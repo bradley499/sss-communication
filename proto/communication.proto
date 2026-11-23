@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package sss.communication.proto;
+
+option optimize_for = LITE_RUNTIME;
+
+/// @brief Wire protocol version negotiated during handshake.
+enum ProtocolVersion {
+    PROTOCOL_VERSION_UNSPECIFIED = 0;
+    PROTOCOL_VERSION_1 = 1;
+}
+
+/// @brief Reliability mode for mesh frames.
+enum ReliabilityMode {
+    RELIABLE = 0;
+    UNRELIABLE = 1;
+}
+
+/// @brief Handshake frame sent on new peer connection.
+message HandshakeFrame {
+    ProtocolVersion protocol_version = 1;
+    optional uint32 listen_port = 2;
+    optional bytes machine_boot_identifier = 3;
+    optional bool prefer_shared_memory = 4;
+}
+
+/// @brief Data frame carrying a chunk of a logical broadcast message.
+message DataFrame {
+    uint64 sequence_number = 1;
+    uint32 chunk_index = 2;
+    uint32 total_chunks = 3;
+    bytes payload = 4;
+    int64 timestamp_milliseconds = 5;
+    optional string subject = 6;
+    optional uint64 shared_memory_offset = 7;
+    optional uint64 shared_memory_length = 8;
+}
+
+/// @brief Acknowledgment frame sent when a shared memory payload has been safely read.
+message AcknowledgmentFrame {
+    uint64 sequence_number = 1;
+    optional bytes origin_universally_unique_identifier = 2;
+}
+
+/// @brief Outer mesh frame envelope.
+message MeshFrame {
+    ReliabilityMode mode = 1;
+    bytes source_universally_unique_identifier = 2;
+
+    oneof payload_type {
+        HandshakeFrame handshake = 3;
+        DataFrame data = 4;
+        AcknowledgmentFrame acknowledgment = 5;
+    }
+}
