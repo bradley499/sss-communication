@@ -2,9 +2,8 @@
 
 #include <sss/communication/communication.hpp>
 
-#include "communication/communication_manager.hpp"
 #include "communication_test_access.hpp"
-#include "messaging/message_slicer.hpp"
+#include "runtime/communication_manager.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -16,6 +15,7 @@
 #include <vector>
 
 using namespace sss::communication;
+using namespace sss::communication::core;
 
 namespace
 {
@@ -69,7 +69,7 @@ namespace
             bool all_ready = true;
             for (auto *node : nodes)
             {
-                if (node->connected_peers_count() < expected_per_node)
+                if (CommunicationTestAccess::connected_peers_count(*node) < expected_per_node)
                 {
                     all_ready = false;
                     break;
@@ -274,7 +274,7 @@ TEST(IntegrationSuite, LargeScalePayloadStressTest_32MegabyteUpperBound)
     EXPECT_TRUE(node1.broadcast("bulk/data", large_payload, ReliabilityMode::RELIABLE));
 
     // Dynamic heap overflow should be active on Node 1
-    EXPECT_GT(CommunicationTestAccess::arena(node1).current_heap_overflow_bytes(), 0u);
+    EXPECT_GT(CommunicationTestAccess::arena_statistics(node1).current_heap_overflow_bytes, 0u);
 
     // Step both nodes until Node 2 stages the message
     std::optional<Message> message;
@@ -293,20 +293,20 @@ TEST(IntegrationSuite, LargeScalePayloadStressTest_32MegabyteUpperBound)
     EXPECT_EQ(std::memcmp(payload_view(*message).data(), large_payload.data(), large_payload.size()), 0);
 
     // Dynamic heap overflow should be active on Node 2 while message is held
-    EXPECT_GT(CommunicationTestAccess::arena(node2).current_heap_overflow_bytes(), 0u);
+    EXPECT_GT(CommunicationTestAccess::arena_statistics(node2).current_heap_overflow_bytes, 0u);
 
     // Release message on Node 2
     message.reset();
 
-    // Node 1 clears its registry sequence after transmission
-    CommunicationTestAccess::central_registry(node1).clear();
+    // Node 1 clears its active sequence replay cache after transmission
+    CommunicationTestAccess::clear_active_sequences(node1);
 
     // Step to drain deferred reclamation queues
     step_nodes(nodes, 10, 0);
 
     // Both nodes return current_heap_overflow_bytes() to zero
-    EXPECT_EQ(CommunicationTestAccess::arena(node2).current_heap_overflow_bytes(), 0u);
-    EXPECT_EQ(CommunicationTestAccess::arena(node1).current_heap_overflow_bytes(), 0u);
+    EXPECT_EQ(CommunicationTestAccess::arena_statistics(node2).current_heap_overflow_bytes, 0u);
+    EXPECT_EQ(CommunicationTestAccess::arena_statistics(node1).current_heap_overflow_bytes, 0u);
 
     // 8-Megabyte UNRELIABLE payload stress test (8,389 chunks)
     std::vector<uint8_t> large_unreliable((8 * 1024 * 1024));
@@ -315,7 +315,7 @@ TEST(IntegrationSuite, LargeScalePayloadStressTest_32MegabyteUpperBound)
     EXPECT_TRUE(node2.broadcast("bulk/unreliable_stress", large_unreliable, ReliabilityMode::UNRELIABLE));
 
     // Dynamic heap overflow should be active on Node 2
-    EXPECT_GT(CommunicationTestAccess::arena(node2).current_heap_overflow_bytes(), 0u);
+    EXPECT_GT(CommunicationTestAccess::arena_statistics(node2).current_heap_overflow_bytes, 0u);
 
     // Step both nodes until Node 1 stages the unreliable message
     std::optional<Message> unreliable_message;
@@ -334,20 +334,20 @@ TEST(IntegrationSuite, LargeScalePayloadStressTest_32MegabyteUpperBound)
     EXPECT_EQ(std::memcmp(payload_view(*unreliable_message).data(), large_unreliable.data(), large_unreliable.size()), 0);
 
     // Dynamic heap overflow should be active on Node 1 while holding the message
-    EXPECT_GT(CommunicationTestAccess::arena(node1).current_heap_overflow_bytes(), 0u);
+    EXPECT_GT(CommunicationTestAccess::arena_statistics(node1).current_heap_overflow_bytes, 0u);
 
     // Release message on Node 1
     unreliable_message.reset();
 
-    // Node 2 clears its registry sequence after transmission
-    CommunicationTestAccess::central_registry(node2).clear();
+    // Node 2 clears its active sequence replay cache after transmission
+    CommunicationTestAccess::clear_active_sequences(node2);
 
     // Step to drain deferred reclamation queues
     step_nodes(nodes, 10, 0);
 
     // Both nodes return current_heap_overflow_bytes() to zero
-    EXPECT_EQ(CommunicationTestAccess::arena(node1).current_heap_overflow_bytes(), 0u);
-    EXPECT_EQ(CommunicationTestAccess::arena(node2).current_heap_overflow_bytes(), 0u);
+    EXPECT_EQ(CommunicationTestAccess::arena_statistics(node1).current_heap_overflow_bytes, 0u);
+    EXPECT_EQ(CommunicationTestAccess::arena_statistics(node2).current_heap_overflow_bytes, 0u);
 }
 
 TEST(IntegrationSuite, ThreeNodeLinearTopologySplitHorizonRelayTest)
@@ -366,12 +366,12 @@ TEST(IntegrationSuite, ThreeNodeLinearTopologySplitHorizonRelayTest)
     while ((std::chrono::steady_clock::now() - start) < std::chrono::milliseconds(5000))
     {
         step_nodes(nodes, 1, 1);
-        if ((node1.connected_peers_count() >= 1) && (node2.connected_peers_count() >= 2) && (node3.connected_peers_count() >= 1))
+        if ((CommunicationTestAccess::connected_peers_count(node1) >= 1) && (CommunicationTestAccess::connected_peers_count(node2) >= 2) && (CommunicationTestAccess::connected_peers_count(node3) >= 1))
             break;
     }
-    ASSERT_GE(node1.connected_peers_count(), 1u);
-    ASSERT_GE(node2.connected_peers_count(), 2u);
-    ASSERT_GE(node3.connected_peers_count(), 1u);
+    ASSERT_GE(CommunicationTestAccess::connected_peers_count(node1), 1u);
+    ASSERT_GE(CommunicationTestAccess::connected_peers_count(node2), 2u);
+    ASSERT_GE(CommunicationTestAccess::connected_peers_count(node3), 1u);
 
     // 5-Kilobyte multi-chunk payload (requiring 6 chunks)
     std::vector<uint8_t> payload((5 * 1024), 0x33);
@@ -543,8 +543,8 @@ TEST(IntegrationSuite, MultiNodeApplicationBackpressureAndFlowControlVerificatio
         step_nodes(nodes, 1, 1);
 
     // Connections remain active and stable
-    EXPECT_EQ(node1.connected_peers_count(), 1u);
-    EXPECT_EQ(node2.connected_peers_count(), 1u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node1), 1u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node2), 1u);
 
     // Node 2 consumes Message 1
     auto m1 = node2.pop_message();
@@ -580,8 +580,8 @@ TEST(IntegrationSuite, TwoConcurrentMessagesExceedingReassemblyArenaSaturationDr
     ASSERT_TRUE(connected);
 
     // Verify receiver memory arena has exactly one slot preallocated
-    ASSERT_EQ(CommunicationTestAccess::arena(node2).available_slots(), 1u);
-    ASSERT_EQ(CommunicationTestAccess::arena(node2).maximum_heap_overflow_bytes(), 0u);
+    ASSERT_EQ(CommunicationTestAccess::arena_statistics(node2).available_slots, 1u);
+    ASSERT_EQ(CommunicationTestAccess::arena_statistics(node2).maximum_heap_overflow_bytes, 0u);
 
     // Construct two 300-Kilobyte payloads (together 600 KB, which exceed 1 slot limit)
     std::vector<uint8_t> payload1((300 * 1024), 0x11);
@@ -624,7 +624,7 @@ TEST(IntegrationSuite, TwoConcurrentMessagesExceedingReassemblyArenaSaturationDr
     step_nodes(nodes, 5, 0);
 
     // Verify receiver memory arena restored capacity
-    EXPECT_EQ(CommunicationTestAccess::arena(node2).available_slots(), 1u);
+    EXPECT_EQ(CommunicationTestAccess::arena_statistics(node2).available_slots, 1u);
 
     // Transmit third message after arena memory recovery
     std::vector<uint8_t> payload3((300 * 1024), 0x33);
@@ -664,7 +664,7 @@ TEST(IntegrationSuite, TwoConcurrentReliableMessagesFlowControlBackpressureUnder
     ASSERT_TRUE(connected);
 
     // Verify receiver memory arena has exactly one slot preallocated
-    ASSERT_EQ(CommunicationTestAccess::arena(node2).available_slots(), 1u);
+    ASSERT_EQ(CommunicationTestAccess::arena_statistics(node2).available_slots, 1u);
 
     // Two 300-Kilobyte reliable payloads (together 600 KB, exceeding 1 slot capacity)
     std::vector<uint8_t> payload1((300 * 1024), 0xAA);
@@ -716,7 +716,7 @@ TEST(IntegrationSuite, TwoConcurrentReliableMessagesFlowControlBackpressureUnder
     // Release second message and verify full memory recovery
     message2.reset();
     step_nodes(nodes, 5, 0);
-    EXPECT_EQ(CommunicationTestAccess::arena(node2).available_slots(), 1u);
+    EXPECT_EQ(CommunicationTestAccess::arena_statistics(node2).available_slots, 1u);
 }
 
 TEST(IntegrationSuite, MultiSlotArenaConcurrentSaturationBoundary)
@@ -734,7 +734,7 @@ TEST(IntegrationSuite, MultiSlotArenaConcurrentSaturationBoundary)
     bool connected = wait_for_connections(nodes, 1, std::chrono::milliseconds(2000));
     ASSERT_TRUE(connected);
 
-    ASSERT_EQ(CommunicationTestAccess::arena(node2).available_slots(), 16u);
+    ASSERT_EQ(CommunicationTestAccess::arena_statistics(node2).available_slots, 16u);
 
     // Each message payload is 40 KB (fits in a single 64 KB slot)
     std::vector<uint8_t> payload((40 * 1024), 0x55);
@@ -792,7 +792,7 @@ TEST(IntegrationSuite, MultiSlotArenaConcurrentSaturationBoundary)
     step_nodes(nodes, 5, 0);
 
     // Memory arena must return all 16 slots back to freelist
-    EXPECT_EQ(CommunicationTestAccess::arena(node2).available_slots(), 16u);
+    EXPECT_EQ(CommunicationTestAccess::arena_statistics(node2).available_slots, 16u);
 }
 
 TEST(IntegrationSuite, PostHandshakeSyncPeerSourceExclusionAndFullMessageFilter)
@@ -805,25 +805,25 @@ TEST(IntegrationSuite, PostHandshakeSyncPeerSourceExclusionAndFullMessageFilter)
 
     // Message A: complete message originating from Node 1
     std::vector<uint8_t> payload_a(150, 0xAA);
-    auto chunks_a = message_slicer::slice(CommunicationTestAccess::arena(node1), node1.node_identifier_bytes(), "sync/msg_a", payload_a, ReliabilityMode::RELIABLE, 1000, CommunicationTestAccess::now(node1));
+    auto chunks_a = CommunicationTestAccess::mesh_core(node1).slice_data_frames("sync/msg_a", payload_a.data(), payload_a.size(), ReliabilityMode::RELIABLE, 1000, CommunicationTestAccess::now(node1));
     ASSERT_FALSE(chunks_a.empty());
-    CommunicationTestAccess::central_registry(node1).register_sequence(1000, chunks_a);
-    EXPECT_TRUE(CommunicationTestAccess::central_registry(node1).is_full_message(1000));
+    CommunicationTestAccess::register_active_sequence(node1, 1000, chunks_a);
+    EXPECT_TRUE(CommunicationTestAccess::is_active_sequence_complete(node1, 1000));
 
     // Message B: complete message originating from Node 2
     std::vector<uint8_t> payload_b(150, 0xBB);
-    auto chunks_b = message_slicer::slice(CommunicationTestAccess::arena(node1), node2.node_identifier_bytes(), "sync/msg_b", payload_b, ReliabilityMode::RELIABLE, 1001, CommunicationTestAccess::now(node1));
+    auto chunks_b = CommunicationTestAccess::mesh_core(node1).slice_data_frames("sync/msg_b", payload_b.data(), payload_b.size(), ReliabilityMode::RELIABLE, 1001, CommunicationTestAccess::now(node1), node2.node_identifier_bytes());
     ASSERT_FALSE(chunks_b.empty());
-    CommunicationTestAccess::central_registry(node1).register_sequence(1001, chunks_b);
-    EXPECT_TRUE(CommunicationTestAccess::central_registry(node1).is_full_message(1001));
+    CommunicationTestAccess::register_active_sequence(node1, 1001, chunks_b);
+    EXPECT_TRUE(CommunicationTestAccess::is_active_sequence_complete(node1, 1001));
 
     // Message C: incomplete message originating from Node 1
     std::vector<uint8_t> payload_c((150 * 1024), 0xCC);
-    auto chunks_c = message_slicer::slice(CommunicationTestAccess::arena(node1), node1.node_identifier_bytes(), "sync/msg_c", payload_c, ReliabilityMode::RELIABLE, 1002, CommunicationTestAccess::now(node1));
+    auto chunks_c = CommunicationTestAccess::mesh_core(node1).slice_data_frames("sync/msg_c", payload_c.data(), payload_c.size(), ReliabilityMode::RELIABLE, 1002, CommunicationTestAccess::now(node1));
     ASSERT_GE(chunks_c.size(), 2u);
     // Register only chunk 0 so message is not complete
-    CommunicationTestAccess::central_registry(node1).register_sequence(1002, {chunks_c[0]});
-    EXPECT_FALSE(CommunicationTestAccess::central_registry(node1).is_full_message(1002));
+    CommunicationTestAccess::register_active_sequence(node1, 1002, {chunks_c[0]});
+    EXPECT_FALSE(CommunicationTestAccess::is_active_sequence_complete(node1, 1002));
 
     // Connect Node 1 and Node 2 and complete the handshake
     std::vector<CommunicationManager *> nodes = {&node1, &node2};
@@ -886,15 +886,15 @@ TEST(IntegrationSuite, SimultaneousPeerConnectionCollisionTieBreaker)
             break;
     }
 
-    EXPECT_EQ(node1.connected_peers_count(), 1u);
-    EXPECT_EQ(node2.connected_peers_count(), 1u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node1), 1u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node2), 1u);
     EXPECT_EQ(CommunicationTestAccess::peer_sessions(node1).size(), 1u);
     EXPECT_EQ(CommunicationTestAccess::peer_sessions(node2).size(), 1u);
 
     // Node 2 has the larger UUID (...0028 > ...0027).
     // Node 2 keeps its outbound connection, Node 1 keeps its inbound connection.
-    bool const node1_is_outbound = CommunicationTestAccess::peer_sessions(node1).begin()->second->is_outbound();
-    bool const node2_is_outbound = CommunicationTestAccess::peer_sessions(node2).begin()->second->is_outbound();
+    bool const node1_is_outbound = CommunicationTestAccess::peer_sessions(node1).front()->is_outbound();
+    bool const node2_is_outbound = CommunicationTestAccess::peer_sessions(node2).front()->is_outbound();
     EXPECT_FALSE(node1_is_outbound);
     EXPECT_TRUE(node2_is_outbound);
 
@@ -942,9 +942,16 @@ TEST(IntegrationSuite, SharedMemoryFallbackToWebTransportWhenDisabledOrMismatche
     ASSERT_TRUE(wait_for_connections(nodes, 1, std::chrono::milliseconds(2000)));
 
     // Verify fallback: peer sessions must not have local SHM enabled due to preference mismatch
-    for (auto const &[connection_wsi, peer_session] : CommunicationTestAccess::peer_sessions(node1))
-        if (peer_session && peer_session->is_handshake_completed())
-            EXPECT_FALSE(peer_session->is_local_shared_memory());
+    for (std::unique_ptr<PeerSession> const &peer_session : CommunicationTestAccess::peer_sessions(node1))
+        for (std::unique_ptr<PeerSession> const &peer_session : CommunicationTestAccess::peer_sessions(node1))
+        {
+            if (!peer_session)
+                continue;
+            core::TransportHandle const connection_wsi = peer_session->transport_handle();
+            (void)connection_wsi;
+            if (peer_session && peer_session->is_handshake_completed())
+                EXPECT_FALSE(peer_session->is_local_shared_memory());
+        }
 
     // Broadcast 512KB payload over pure WebTransport fallback path
     std::vector<uint8_t> payload((1024 * 512), 0x7E);
@@ -979,9 +986,16 @@ TEST(IntegrationSuite, SharedMemoryBidirectionalExchange)
     ASSERT_TRUE(wait_for_connections(nodes, 1, std::chrono::milliseconds(2000)));
 
     // Both peers should negotiate local SHM
-    for (auto const &[connection_wsi, peer_session] : CommunicationTestAccess::peer_sessions(node1))
-        if (peer_session && peer_session->is_handshake_completed())
-            EXPECT_TRUE(peer_session->is_local_shared_memory());
+    for (std::unique_ptr<PeerSession> const &peer_session : CommunicationTestAccess::peer_sessions(node1))
+        for (std::unique_ptr<PeerSession> const &peer_session : CommunicationTestAccess::peer_sessions(node1))
+        {
+            if (!peer_session)
+                continue;
+            core::TransportHandle const connection_wsi = peer_session->transport_handle();
+            (void)connection_wsi;
+            if (peer_session && peer_session->is_handshake_completed())
+                EXPECT_TRUE(peer_session->is_local_shared_memory());
+        }
 
     std::vector<uint8_t> payload1((1024 * 256), 0xAA);
     std::vector<uint8_t> payload2((1024 * 256), 0xBB);
@@ -1073,11 +1087,11 @@ TEST(IntegrationSuite, MixedTopologyFallbackToWebTransportWhenOnePeerIsRemoteOrD
     while ((std::chrono::steady_clock::now() - start_conn) < std::chrono::seconds(3))
     {
         step_nodes(nodes, 1, 1);
-        if ((node1.connected_peers_count() == 2) && (node2.connected_peers_count() == 1) && (node3.connected_peers_count() == 1))
+        if ((CommunicationTestAccess::connected_peers_count(node1) == 2) && (CommunicationTestAccess::connected_peers_count(node2) == 1) && (CommunicationTestAccess::connected_peers_count(node3) == 1))
             break;
     }
 
-    ASSERT_EQ(node1.connected_peers_count(), 2u);
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node1), 2u);
 
     // Broadcast from Node 1. Because Node 3 does NOT have local SHM enabled,
     // Node 1 must fallback to WebTransport so that Node 3 receives the complete payload over QUIC.
@@ -1157,11 +1171,11 @@ TEST(IntegrationSuite, SharedMemoryPeerCrashLeaseReclamation)
     while ((std::chrono::steady_clock::now() - start_conn) < std::chrono::seconds(3))
     {
         step_nodes(nodes, 1, 1);
-        if ((node1.connected_peers_count() == 2) && (node2.connected_peers_count() == 1) && (node3.connected_peers_count() == 1))
+        if ((CommunicationTestAccess::connected_peers_count(node1) == 2) && (CommunicationTestAccess::connected_peers_count(node2) == 1) && (CommunicationTestAccess::connected_peers_count(node3) == 1))
             break;
     }
 
-    ASSERT_EQ(node1.connected_peers_count(), 2u);
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node1), 2u);
 
     // Node 1 broadcasts 1.5MB (occupying >75% of 2MB buffer)
     std::vector<uint8_t> payload((1500 * 1024), 0x99);
@@ -1190,16 +1204,20 @@ TEST(IntegrationSuite, SharedMemoryPeerCrashLeaseReclamation)
     EXPECT_FALSE(node1.broadcast("shm/crash/payload_blocked", payload, ReliabilityMode::RELIABLE));
 
     // Simulate Node 2 disconnecting: locate Node 2's session on Node 1 and disconnect it
-    struct lws *node2_wsi = nullptr;
-    for (auto const &[connection_wsi, peer_session] : CommunicationTestAccess::peer_sessions(node1))
+    core::TransportHandle node2_wsi = core::TransportHandle::INVALID;
+    for (std::unique_ptr<PeerSession> const &peer_session : CommunicationTestAccess::peer_sessions(node1))
     {
+        if (!peer_session)
+            continue;
+        core::TransportHandle const connection_wsi = peer_session->transport_handle();
+        (void)connection_wsi;
         if (peer_session && (peer_session->remote_identifier() == node2.node_identifier_bytes()))
         {
             node2_wsi = connection_wsi;
             break;
         }
     }
-    ASSERT_NE(node2_wsi, nullptr);
+    ASSERT_NE(node2_wsi, core::TransportHandle::INVALID);
 
     // Trigger explicit disconnect and destruction cleanup on Node 1
     CommunicationTestAccess::handle_destroy(node1, node2_wsi);
@@ -1226,13 +1244,13 @@ TEST(IntegrationSuite, MixedTopologyMultiNodeHubBroadcastWithSHMAndWebTransportP
     while ((std::chrono::steady_clock::now() - start_conn) < std::chrono::seconds(4))
     {
         step_nodes(nodes, 1, 1);
-        if ((node1.connected_peers_count() == 2) && (node2.connected_peers_count() == 1) && (node3.connected_peers_count() == 1))
+        if ((CommunicationTestAccess::connected_peers_count(node1) == 2) && (CommunicationTestAccess::connected_peers_count(node2) == 1) && (CommunicationTestAccess::connected_peers_count(node3) == 1))
             break;
     }
 
-    ASSERT_EQ(node1.connected_peers_count(), 2u);
-    ASSERT_EQ(node2.connected_peers_count(), 1u);
-    ASSERT_EQ(node3.connected_peers_count(), 1u);
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node1), 2u);
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node2), 1u);
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node3), 1u);
 
     // Hub Node 1 broadcasts 100KB payload to all peers
     std::vector<uint8_t> payload_hub((100 * 1024), 0xAA);
@@ -1384,18 +1402,22 @@ TEST(IntegrationSuite, SharedMemoryPeerDisconnectionAndReconnectionRenegotiation
     step_nodes(nodes, 5, 1);
 
     // Phase 2: Disconnect Node 2 cleanly on Node 1 by destroying Node 2's session
-    struct lws *node2_wsi = nullptr;
-    for (auto const &[connection_wsi, peer_session] : CommunicationTestAccess::peer_sessions(node1))
+    core::TransportHandle node2_wsi = core::TransportHandle::INVALID;
+    for (std::unique_ptr<PeerSession> const &peer_session : CommunicationTestAccess::peer_sessions(node1))
     {
+        if (!peer_session)
+            continue;
+        core::TransportHandle const connection_wsi = peer_session->transport_handle();
+        (void)connection_wsi;
         if (peer_session && (peer_session->remote_identifier() == node2->node_identifier_bytes()))
         {
             node2_wsi = connection_wsi;
             break;
         }
     }
-    ASSERT_NE(node2_wsi, nullptr);
+    ASSERT_NE(node2_wsi, core::TransportHandle::INVALID);
     CommunicationTestAccess::handle_destroy(node1, node2_wsi);
-    EXPECT_EQ(node1.connected_peers_count(), 0u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node1), 0u);
 
     // Destroy Node 2 instance
     node2.reset();
@@ -1453,7 +1475,7 @@ TEST(IntegrationSuite, MixedTopologyBackpressureWhenPeerQueueSaturates)
     while ((std::chrono::steady_clock::now() - start_conn) < std::chrono::milliseconds(5000))
     {
         step_nodes(nodes, 1, 1);
-        if ((node1.connected_peers_count() >= 2) && (node2.connected_peers_count() >= 1) && (node3.connected_peers_count() >= 1))
+        if ((CommunicationTestAccess::connected_peers_count(node1) >= 2) && (CommunicationTestAccess::connected_peers_count(node2) >= 1) && (CommunicationTestAccess::connected_peers_count(node3) >= 1))
         {
             connected = true;
             break;
@@ -1527,7 +1549,7 @@ TEST(IntegrationSuite, SharedMemoryMultiPeerAsymmetricAckBackpressure)
     while ((std::chrono::steady_clock::now() - start_conn) < std::chrono::milliseconds(5000))
     {
         step_nodes(all_nodes, 1, 1);
-        if ((node1.connected_peers_count() >= 2) && (node2.connected_peers_count() >= 1) && (node3.connected_peers_count() >= 1))
+        if ((CommunicationTestAccess::connected_peers_count(node1) >= 2) && (CommunicationTestAccess::connected_peers_count(node2) >= 1) && (CommunicationTestAccess::connected_peers_count(node3) >= 1))
         {
             connected = true;
             break;
@@ -1652,7 +1674,7 @@ TEST(IntegrationSuite, DynamicPeerJoinDuringActiveSharedMemoryOperation)
     while ((std::chrono::steady_clock::now() - start_conn3) < std::chrono::milliseconds(5000))
     {
         step_nodes(all_nodes, 1, 1);
-        if ((node1.connected_peers_count() >= 2) && (node2.connected_peers_count() >= 1) && (node3.connected_peers_count() >= 1))
+        if ((CommunicationTestAccess::connected_peers_count(node1) >= 2) && (CommunicationTestAccess::connected_peers_count(node2) >= 1) && (CommunicationTestAccess::connected_peers_count(node3) >= 1))
         {
             connected3 = true;
             break;
@@ -1713,7 +1735,7 @@ TEST(IntegrationSuite, MixedTopologyDualDispatchSharedMemoryAndWebTransportParit
     while ((std::chrono::steady_clock::now() - start_conn) < std::chrono::milliseconds(5000))
     {
         step_nodes(nodes, 1, 1);
-        if ((node1.connected_peers_count() >= 2) && (node2.connected_peers_count() >= 1) && (node3.connected_peers_count() >= 1))
+        if ((CommunicationTestAccess::connected_peers_count(node1) >= 2) && (CommunicationTestAccess::connected_peers_count(node2) >= 1) && (CommunicationTestAccess::connected_peers_count(node3) >= 1))
         {
             connected = true;
             break;
@@ -1755,10 +1777,10 @@ TEST(IntegrationSuite, MixedTopologyDualDispatchSharedMemoryAndWebTransportParit
 
     // Verify dual-dispatch transport mechanism internally:
     // Node 2 is a co-located local peer and received via zero-copy shared memory
-    EXPECT_GT(node2.total_shared_memory_messages_received(), 0u);
+    EXPECT_GT(CommunicationTestAccess::total_shared_memory_messages_received(node2), 0u);
 
     // Node 3 is a WebTransport peer (prefer_shared_memory = false) and received via wire streams
-    EXPECT_EQ(node3.total_shared_memory_messages_received(), 0u);
+    EXPECT_EQ(CommunicationTestAccess::total_shared_memory_messages_received(node3), 0u);
 }
 
 TEST(IntegrationSuite, PublicCommunicationFacadeEndToEndExchange)
@@ -1869,8 +1891,8 @@ TEST(IntegrationSuite, EstablishedConnectionSurvivesBeyondHandshakeTimeout)
     while (std::chrono::steady_clock::now() < soak_deadline)
         step_nodes(nodes, 1, 10);
 
-    EXPECT_EQ(node1.connected_peers_count(), 1u);
-    EXPECT_EQ(node2.connected_peers_count(), 1u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node1), 1u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node2), 1u);
 
     std::vector<uint8_t> payload(64, 0x5A);
     EXPECT_TRUE(node1.broadcast("soak/after_timeout", payload, ReliabilityMode::RELIABLE));
@@ -1899,17 +1921,18 @@ TEST(IntegrationSuite, PersistentReliableStreamPoolMultiSubjectExchange)
     std::vector<CommunicationManager *> nodes = {&node1, &node2};
     ASSERT_TRUE(wait_for_connections(nodes, 1, std::chrono::milliseconds(2000)));
 
-    auto const find_primary_session_handle_for_subject = [&node1](std::string const &subject) -> struct lws *
+    auto const find_primary_session_handle_for_subject = [&node1](std::string const &subject) -> core::TransportHandle
     {
         auto const &sessions = CommunicationTestAccess::peer_sessions(node1);
         if (sessions.empty())
-            return nullptr;
-        PeerSession *const session = sessions.begin()->second.get();
+            return core::TransportHandle::INVALID;
+        PeerSession *const session = sessions.front().get();
         if (session == nullptr)
-            return nullptr;
-        MessageDescriptor const probe_descriptor(SlotDescriptor{}, nullptr, 0, 64, 1, 9, 1ULL, 0, 1, ReliabilityMode::RELIABLE, std::chrono::steady_clock::now(), true, subject, NodeIdentifier{});
+            return core::TransportHandle::INVALID;
+        core::LeasedBuffer probe_leased_buffer{};
+        MessageDescriptor const probe_descriptor(std::move(probe_leased_buffer), 0U, 64U, 1U, nullptr, 1ULL, 0, 1, ReliabilityMode::RELIABLE, std::chrono::steady_clock::now(), true, subject, NodeIdentifier{});
         std::size_t const lane_index = session->resolve_lane_index(probe_descriptor);
-        return session->reliable_stream_lane(lane_index).stream_websocket_instance;
+        return session->reliable_stream_lane(lane_index).stream_handle;
     };
 
     // Send an initial message on stream/alpha to open its persistent lane and capture its handle
@@ -1925,8 +1948,8 @@ TEST(IntegrationSuite, PersistentReliableStreamPoolMultiSubjectExchange)
     ASSERT_TRUE(seed_received.has_value());
     EXPECT_EQ(seed_received->subject, "stream/alpha");
 
-    struct lws *const initial_alpha_stream = find_primary_session_handle_for_subject("stream/alpha");
-    ASSERT_NE(initial_alpha_stream, nullptr);
+    core::TransportHandle const initial_alpha_stream = find_primary_session_handle_for_subject("stream/alpha");
+    ASSERT_NE(initial_alpha_stream, core::TransportHandle::INVALID);
 
     // Exchange reliable multi-message traffic across 6 distinct subjects
     std::vector<std::string> const subjects = {"stream/alpha", "stream/beta", "stream/gamma", "stream/delta", "stream/epsilon", "stream/zeta"};
@@ -1966,12 +1989,12 @@ TEST(IntegrationSuite, PersistentReliableStreamPoolMultiSubjectExchange)
     EXPECT_EQ(received_count, total_expected_messages);
 
     // Same lane handle must stay open and reused for subsequent messages on stream/alpha
-    struct lws *const final_alpha_stream = find_primary_session_handle_for_subject("stream/alpha");
+    core::TransportHandle const final_alpha_stream = find_primary_session_handle_for_subject("stream/alpha");
     EXPECT_EQ(final_alpha_stream, initial_alpha_stream);
 
     auto const &sessions = CommunicationTestAccess::peer_sessions(node1);
     ASSERT_FALSE(sessions.empty());
-    PeerSession const *const sender_session = sessions.begin()->second.get();
+    PeerSession const *const sender_session = sessions.front().get();
     ASSERT_NE(sender_session, nullptr);
     EXPECT_EQ(sender_session->reliable_stream_pool_size(), 4u);
     EXPECT_GT(sender_session->active_stream_handles().size(), 1u);
@@ -2015,11 +2038,11 @@ TEST(IntegrationSuite, PersistentReliableStreamSustainedMultiMegabyteBurst)
 
     auto const &sessions = CommunicationTestAccess::peer_sessions(node1);
     ASSERT_FALSE(sessions.empty());
-    PeerSession const *const sender_session = sessions.begin()->second.get();
+    PeerSession const *const sender_session = sessions.front().get();
     ASSERT_NE(sender_session, nullptr);
     ASSERT_EQ(sender_session->reliable_stream_pool_size(), 1u);
-    struct lws *const persistent_stream_handle = sender_session->active_stream_websocket_instance();
-    ASSERT_NE(persistent_stream_handle, nullptr);
+    core::TransportHandle const persistent_stream_handle = sender_session->reliable_stream_lane(0).stream_handle;
+    ASSERT_NE(persistent_stream_handle, core::TransportHandle::INVALID);
 
     // Stream 19 more 150 KB messages (= 3.0 MB cumulative across one non-FIN child stream)
     for (std::size_t message_index = 1; message_index < MESSAGE_COUNT; ++message_index)
@@ -2045,6 +2068,6 @@ TEST(IntegrationSuite, PersistentReliableStreamSustainedMultiMegabyteBurst)
     for (std::size_t expected_index = 0; expected_index < MESSAGE_COUNT; ++expected_index)
         EXPECT_EQ(received_indices[expected_index], expected_index);
 
-    EXPECT_EQ(sender_session->active_stream_websocket_instance(), persistent_stream_handle);
+    EXPECT_EQ(sender_session->reliable_stream_lane(0).stream_handle, persistent_stream_handle);
     EXPECT_EQ(sender_session->active_stream_handles().size(), 1u);
 }

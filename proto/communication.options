@@ -1,0 +1,4 @@
+sss.communication.proto.MeshFrame no_unions:true
+sss.communication.proto.MeshFrame.source_universally_unique_identifier type:FT_CALLBACK
+sss.communication.proto.DataFrame.payload type:FT_CALLBACK
+sss.communication.proto.DataFrame.subject type:FT_CALLBACK

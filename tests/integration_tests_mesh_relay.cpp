@@ -7,9 +7,8 @@
 
 #include <sss/communication/communication.hpp>
 
-#include "communication/communication_manager.hpp"
 #include "communication_test_access.hpp"
-#include "messaging/message_slicer.hpp"
+#include "runtime/communication_manager.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -23,6 +22,7 @@
 #include <vector>
 
 using namespace sss::communication;
+using namespace sss::communication::core;
 
 namespace
 {
@@ -154,7 +154,7 @@ TEST(IntegrationSuite, WebTransportToWebTransportToSharedMemoryMultiChunkRelayRe
     while ((std::chrono::steady_clock::now() - connection_start_time) < std::chrono::seconds(5))
     {
         step_nodes(nodes, 1, 1);
-        if ((node1.connected_peers_count() >= 1) && (node2.connected_peers_count() >= 2) && (node3.connected_peers_count() >= 1))
+        if ((CommunicationTestAccess::connected_peers_count(node1) >= 1) && (CommunicationTestAccess::connected_peers_count(node2) >= 2) && (CommunicationTestAccess::connected_peers_count(node3) >= 1))
         {
             connections_established = true;
             break;
@@ -162,9 +162,9 @@ TEST(IntegrationSuite, WebTransportToWebTransportToSharedMemoryMultiChunkRelayRe
     }
 
     ASSERT_TRUE(connections_established);
-    EXPECT_EQ(node1.connected_peers_count(), 1u);
-    EXPECT_EQ(node2.connected_peers_count(), 2u);
-    EXPECT_EQ(node3.connected_peers_count(), 1u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node1), 1u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node2), 2u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node3), 1u);
 
     // Prepare 64-Kilobyte payload. With buffer_size_bytes = 4096, this requires ~17 chunks.
     std::size_t const payload_byte_count = (64 * 1024);
@@ -198,7 +198,7 @@ TEST(IntegrationSuite, WebTransportToWebTransportToSharedMemoryMultiChunkRelayRe
     EXPECT_EQ(std::memcmp(payload_view(*message_node3).data(), payload.data(), payload.size()), 0);
 
     // Node 3 must have received the message via shared memory
-    EXPECT_GT(node3.total_shared_memory_messages_received(), 0u);
+    EXPECT_GT(CommunicationTestAccess::total_shared_memory_messages_received(node3), 0u);
 
     // Intermediate Node 2 reassembles the message locally as well
     ASSERT_TRUE(message_node2.has_value());
@@ -208,10 +208,10 @@ TEST(IntegrationSuite, WebTransportToWebTransportToSharedMemoryMultiChunkRelayRe
     EXPECT_EQ(std::memcmp(payload_view(*message_node2).data(), payload.data(), payload.size()), 0);
 
     // Intermediate Node 2 must have received wire chunks from Node 1, NOT shared memory
-    EXPECT_EQ(node2.total_shared_memory_messages_received(), 0u);
+    EXPECT_EQ(CommunicationTestAccess::total_shared_memory_messages_received(node2), 0u);
 
     // Source Node 1 does not use shared memory
-    EXPECT_EQ(node1.total_shared_memory_messages_received(), 0u);
+    EXPECT_EQ(CommunicationTestAccess::total_shared_memory_messages_received(node1), 0u);
 
     // Split-horizon verification: Node 1 must NOT receive its own broadcast back
     EXPECT_FALSE(node1.pop_message().has_value());
@@ -248,7 +248,7 @@ TEST(IntegrationSuite, WebTransportToWebTransportToSharedMemoryMultiChunkRelayUn
     while ((std::chrono::steady_clock::now() - connection_start_time) < std::chrono::seconds(5))
     {
         step_nodes(nodes, 1, 1);
-        if ((node1.connected_peers_count() >= 1) && (node2.connected_peers_count() >= 2) && (node3.connected_peers_count() >= 1))
+        if ((CommunicationTestAccess::connected_peers_count(node1) >= 1) && (CommunicationTestAccess::connected_peers_count(node2) >= 2) && (CommunicationTestAccess::connected_peers_count(node3) >= 1))
         {
             connections_established = true;
             break;
@@ -256,9 +256,9 @@ TEST(IntegrationSuite, WebTransportToWebTransportToSharedMemoryMultiChunkRelayUn
     }
 
     ASSERT_TRUE(connections_established);
-    EXPECT_EQ(node1.connected_peers_count(), 1u);
-    EXPECT_EQ(node2.connected_peers_count(), 2u);
-    EXPECT_EQ(node3.connected_peers_count(), 1u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node1), 1u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node2), 2u);
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node3), 1u);
 
     // Prepare 32-Kilobyte payload. With buffer_size_bytes = 4096, this requires ~9 chunks.
     std::size_t const payload_byte_count = (32 * 1024);
@@ -292,7 +292,7 @@ TEST(IntegrationSuite, WebTransportToWebTransportToSharedMemoryMultiChunkRelayUn
     EXPECT_EQ(std::memcmp(payload_view(*message_node3).data(), payload.data(), payload.size()), 0);
 
     // Node 3 must have received the message via shared memory
-    EXPECT_GT(node3.total_shared_memory_messages_received(), 0u);
+    EXPECT_GT(CommunicationTestAccess::total_shared_memory_messages_received(node3), 0u);
 
     // Intermediate Node 2 reassembles the message locally as well
     ASSERT_TRUE(message_node2.has_value());
@@ -302,10 +302,10 @@ TEST(IntegrationSuite, WebTransportToWebTransportToSharedMemoryMultiChunkRelayUn
     EXPECT_EQ(std::memcmp(payload_view(*message_node2).data(), payload.data(), payload.size()), 0);
 
     // Intermediate Node 2 must have received wire chunks from Node 1, NOT shared memory
-    EXPECT_EQ(node2.total_shared_memory_messages_received(), 0u);
+    EXPECT_EQ(CommunicationTestAccess::total_shared_memory_messages_received(node2), 0u);
 
     // Source Node 1 does not use shared memory
-    EXPECT_EQ(node1.total_shared_memory_messages_received(), 0u);
+    EXPECT_EQ(CommunicationTestAccess::total_shared_memory_messages_received(node1), 0u);
 
     // Split-horizon verification: Node 1 must NOT receive its own broadcast back
     EXPECT_FALSE(node1.pop_message().has_value());

@@ -4,49 +4,41 @@
 
 #include <sss/communication/communication.hpp>
 
-#include "communication/communication_manager.hpp"
-#include "communication/configuration.hpp"
+#include "arena/arena_lifetime_state.hpp"
+#include "arena/memory_arena.hpp"
+#include "arena/object_pool.hpp"
+#include "arena/slot_descriptor.hpp"
+#include "common/circular_fifo_queue.hpp"
+#include "common/configuration.hpp"
+#include "common/message_descriptor.hpp"
+#include "common/network_address_resolver.hpp"
+#include "common/scheduled_event_manager.hpp"
+#include "common/shared_memory_signal_packet.hpp"
+#include "common/universally_unique_identifier.hpp"
 #include "communication_test_access.hpp"
-#include "memory/arena_lifetime_state.hpp"
-#include "memory/memory_arena.hpp"
-#include "memory/multi_producer_multi_consumer_queue.hpp"
-#include "memory/object_pool.hpp"
-#include "memory/shared_memory_manager.hpp"
-#include "memory/slot_descriptor.hpp"
-#include "messaging/central_registry.hpp"
-#include "messaging/inbound_message_pipeline.hpp"
-#include "messaging/mesh_engine.hpp"
-#include "messaging/mesh_relay_router.hpp"
-#include "messaging/mesh_routing_policy.hpp"
-#include "messaging/message_descriptor.hpp"
-#include "messaging/message_descriptor_pool.hpp"
-#include "messaging/message_slicer.hpp"
-#include "messaging/peer_handshake_coordinator.hpp"
-#include "messaging/reassembly_context_pool.hpp"
-#include "messaging/reassembly_manager.hpp"
-#include "messaging/relay_acknowledgment_coordinator.hpp"
-#include "messaging/reliable_relay_tracker.hpp"
-#include "messaging/sequence_cache_key.hpp"
-#include "messaging/sequence_cache_table.hpp"
-#include "messaging/strict_sequence_buffer.hpp"
-#include "transport/dropped_sequence_tracker.hpp"
-#include "transport/endpoint_identifier.hpp"
-#include "transport/inbound_stream_buffer.hpp"
-#include "transport/network_reactor.hpp"
-#include "transport/peer_session.hpp"
-#include "transport/peer_session_store.hpp"
-#include "transport/stream_frame_decoder.hpp"
-#include "transport/transport_layer_security_certificate.hpp"
-#include "utility/concurrency.hpp"
-#include "utility/inline_node_identifier.hpp"
-#include "utility/network_address_resolver.hpp"
-#include "utility/node_identifier_utility.hpp"
-#include "utility/null_mutex.hpp"
-#include "utility/scheduled_event_manager.hpp"
-#include "utility/universally_unique_identifier.hpp"
-#include "utility/variable_length_integer_codec.hpp"
+#include "context/native_mesh_core.hpp"
+#include "context/transport_services.hpp"
+#include "framing/inbound_stream_buffer.hpp"
+#include "framing/stream_frame_decoder.hpp"
+#include "framing/variable_length_integer_codec.hpp"
+#include "mesh/active_sequence_store.hpp"
+#include "mesh/mesh_engine.hpp"
+#include "mesh/mesh_router.hpp"
+#include "mesh/mesh_session_manager.hpp"
+#include "mesh/peer_transmitter.hpp"
+#include "mesh_core.hpp"
+#include "network/network_reactor.hpp"
+#include "network/peer_sequence_drop_observer.hpp"
+#include "network/peer_session.hpp"
+#include "network/peer_table.hpp"
+#include "network/transport_layer_security_certificate.hpp"
+#include "reassembly/reassembly_manager.hpp"
+#include "reassembly/sequence_cache_table.hpp"
+#include "reassembly/strict_sequence_buffer.hpp"
+#include "runtime/communication_manager.hpp"
+#include "shared_memory/shared_memory_manager.hpp"
+#include "shared_memory/shared_memory_signal_channel.hpp"
 
-#include "communication.pb.h"
 #include <libwebsockets.h>
 
 #include <chrono>
@@ -60,6 +52,7 @@
 #include <vector>
 
 using namespace sss::communication;
+using namespace sss::communication::core;
 
 /**
  * @brief Shared test node identifier constant.
@@ -77,7 +70,7 @@ inline constexpr NodeIdentifier const &test_uuid = test_node_identifier;
  * @param port Listening port number.
  * @param arena_megabytes Memory arena capacity in megabytes.
  * @param buffer_size_bytes Single slot buffer capacity in bytes.
- * @param heap_megabytes Maximum heap overflow capacity in megabytes.
+ * @param heap_megabytes Maximum heap overflow capacity in bytes.
  * @param outbound_queue_depth Maximum outbound queue depth.
  * @param known_peers Optional list of known peer endpoints.
  * @returns Path to the generated YAML configuration file.
@@ -91,7 +84,7 @@ inline std::filesystem::path create_test_configuration(std::string const &filena
     std::ofstream configuration_file(configuration_path);
     configuration_file << "listen_port: " << port << "\n";
     configuration_file << "known_peers:\n";
-    for (auto const &peer_endpoint : known_peers)
+    for (PeerEndpoint const &peer_endpoint : known_peers)
     {
         configuration_file << "  - hostname: \"" << peer_endpoint.hostname() << "\"\n";
         configuration_file << "    port: " << peer_endpoint.port() << "\n";
@@ -114,4 +107,26 @@ inline std::filesystem::path create_test_configuration(std::string const &filena
     configuration_file.close();
 
     return configuration_path;
+}
+
+/**
+ * @brief Create a standalone native MessageDescriptor with mock framing metadata for unit tests.
+ * @param wire_length Total wire byte length.
+ * @param varint_length Leading varint prefix byte length.
+ * @param frame_payload_length Serialized frame payload byte length.
+ * @param sequence_number Logical sequence counter.
+ * @param chunk_index Zero-based chunk index.
+ * @param total_chunks Total chunk count in sequence.
+ * @param reliability_mode Transmission reliability mode.
+ * @param creation_time Monotonic descriptor creation timestamp.
+ * @param is_terminal_chunk Terminal chunk indicator.
+ * @param subject Topic subject string.
+ * @param source_node_identifier Originating node identifier.
+ * @returns Shared pointer to initialized MessageDescriptor.
+ */
+[[nodiscard]] inline std::shared_ptr<MessageDescriptor> make_test_descriptor(std::size_t const wire_length, std::size_t const varint_length, std::size_t const frame_payload_length, uint64_t const sequence_number, uint32_t const chunk_index, uint32_t const total_chunks, ReliabilityMode const reliability_mode, std::chrono::steady_clock::time_point const creation_time, bool const is_terminal_chunk, std::string const &subject, NodeIdentifier const &source_node_identifier)
+{
+    (void)frame_payload_length;
+    core::LeasedBuffer leased_buffer;
+    return std::make_shared<MessageDescriptor>(std::move(leased_buffer), 0U, wire_length, varint_length, nullptr, sequence_number, chunk_index, total_chunks, reliability_mode, creation_time, is_terminal_chunk, subject, source_node_identifier);
 }

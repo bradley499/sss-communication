@@ -1,0 +1,8 @@
+build-essential
+cmake
+git
+nanopb
+libnanopb-dev
+libyaml-cpp-dev
+dpkg-dev
+libgtest-dev

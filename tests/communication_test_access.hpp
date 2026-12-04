@@ -1,9 +1,10 @@
 #pragma once
 
-#include "communication/communication_manager.hpp"
+#include "core/mesh_core_test_access.hpp"
+#include "runtime/communication_manager.hpp"
 
-#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -14,68 +15,234 @@
 namespace sss::communication
 {
     /**
-     * @brief Dedicated test harness fixture class providing privileged access to communication subsystem state.
+     * @brief RAII guard owning a temporary raw core buffer lease for testing arena pressure scenarios.
+     */
+    class ScopedTestBufferLease
+    {
+    public:
+        /**
+         * @brief Construct an empty released lease guard.
+         */
+        ScopedTestBufferLease() noexcept = default;
+
+        /**
+         * @brief Construct a lease guard bound to NativeMeshCore.
+         * @param mesh_core Owning synchronized mesh core pointer.
+         * @param buffer_lease Leased buffer returned by MeshCore::acquire_buffer.
+         */
+        explicit ScopedTestBufferLease(NativeMeshCore *const mesh_core, core::LeasedBuffer &&buffer_lease) noexcept
+            : m_mesh_core(mesh_core),
+              m_lease(std::move(buffer_lease))
+        {
+        }
+
+        /**
+         * @brief Move constructor transferring lease ownership.
+         * @param other Source guard to move from.
+         */
+        ScopedTestBufferLease(ScopedTestBufferLease &&other) noexcept
+            : m_mesh_core(other.m_mesh_core),
+              m_lease(std::move(other.m_lease))
+        {
+            other.m_mesh_core = nullptr;
+            other.m_lease.data = nullptr;
+            other.m_lease.capacity = 0U;
+            other.m_lease.token = core::INVALID_BUFFER_TOKEN;
+        }
+
+        /**
+         * @brief Move assignment transferring lease ownership.
+         * @param other Source guard to move from.
+         * @returns Reference to this guard.
+         */
+        ScopedTestBufferLease &operator=(ScopedTestBufferLease &&other) noexcept
+        {
+            if (this != &other)
+            {
+                this->reset();
+                this->m_mesh_core = other.m_mesh_core;
+                this->m_lease = std::move(other.m_lease);
+                other.m_mesh_core = nullptr;
+                other.m_lease.data = nullptr;
+                other.m_lease.capacity = 0U;
+                other.m_lease.token = core::INVALID_BUFFER_TOKEN;
+            }
+            return *this;
+        }
+
+        ScopedTestBufferLease(ScopedTestBufferLease const &) = delete;
+        ScopedTestBufferLease &operator=(ScopedTestBufferLease const &) = delete;
+
+        /**
+         * @brief Release any held lease back to NativeMeshCore.
+         */
+        ~ScopedTestBufferLease()
+        {
+            this->reset();
+        }
+
+        /**
+         * @brief Check whether this guard holds a valid leased buffer.
+         * @returns True if holding an active lease.
+         */
+        [[nodiscard]] bool is_valid() const noexcept
+        {
+            return (this->m_lease.data != nullptr);
+        }
+
+        /**
+         * @brief Get mutable pointer to leased buffer bytes.
+         * @returns Buffer pointer, or nullptr if invalid.
+         */
+        [[nodiscard]] uint8_t *data() const noexcept
+        {
+            return this->m_lease.data;
+        }
+
+        /**
+         * @brief Release held core buffer lease immediately.
+         */
+        void reset() noexcept
+        {
+            if ((this->m_mesh_core != nullptr) && (this->m_lease.token != core::INVALID_BUFFER_TOKEN))
+                (void)this->m_mesh_core->core().release_buffer(this->m_lease.token);
+            this->m_lease = core::LeasedBuffer{};
+            this->m_mesh_core = nullptr;
+        }
+
+    private:
+        /**
+         * @brief Non-owning pointer to owning NativeMeshCore.
+         */
+        NativeMeshCore *m_mesh_core{nullptr};
+
+        /**
+         * @brief Owned core lease handle and storage pin.
+         */
+        core::LeasedBuffer m_lease{};
+    };
+
+    /**
+     * @brief Test harness providing structured internal access to CommunicationManager and MeshEngine state.
      */
     class CommunicationTestAccess
     {
     public:
         /**
-         * @brief Register a mock peer session for testing.
-         * @param manager Reference to CommunicationManager instance.
-         * @param websocket_instance Mock connection instance pointer.
-         * @param address Mock peer address string.
-         * @param is_outbound Outbound direction flag.
-         * @param limit Directional subject limit configuration.
-         * @returns Pointer to created PeerSession.
+         * @brief Register a mock peer session into the session store with drop observer attached.
+         * @param manager Target CommunicationManager instance.
+         * @param websocket_instance Transport handle key.
+         * @param address Peer address string.
+         * @param is_outbound Outbound connection flag.
+         * @param limit Directional subject limits.
+         * @param handshake_completed Initial handshake state.
+         * @param maximum_pending_packets Optional queue limit override (0 uses configuration).
+         * @returns Raw pointer to inserted PeerSession.
          */
-        static PeerSession *register_mock_peer(CommunicationManager &manager, struct lws *websocket_instance, std::string const &address, bool const is_outbound, PeerLimit const &limit = PeerLimit{}, bool const handshake_completed = true, std::size_t const maximum_pending_packets = 0)
+        static PeerSession *register_mock_peer(CommunicationManager &manager, core::TransportHandle const websocket_instance, std::string const &address, bool const is_outbound, PeerLimit const &limit = PeerLimit{}, bool const handshake_completed = true, std::size_t const maximum_pending_packets = 0)
         {
             std::size_t const effective_capacity = ((maximum_pending_packets > 0) ? maximum_pending_packets : manager.m_configuration.maximum_pending_packets_per_peer());
-            auto session = std::make_unique<PeerSession>(websocket_instance, address, is_outbound, effective_capacity, limit, manager.m_configuration.reliable_stream_pool_size());
+            std::unique_ptr<PeerSession> session = std::make_unique<PeerSession>(websocket_instance, address, is_outbound, effective_capacity, limit, manager.m_configuration.reliable_stream_pool_size());
             session->set_handshake_completed(handshake_completed);
-            PeerSession *raw_session = manager.m_mesh_engine.session_manager().session_store().insert(websocket_instance, std::move(session));
-            manager.m_mesh_engine.attach_session_drop_callback(raw_session);
-            return raw_session;
+            session->set_drop_observer(&manager.m_mesh_engine);
+            return manager.m_mesh_engine.session_store().insert(websocket_instance, std::move(session));
         }
 
         /**
-         * @brief Inject a frame chunk directly into ingress processing for unit testing.
-         * @param manager Reference to CommunicationManager instance.
-         * @param source_identifier Originating node identifier.
-         * @param sequence_number Message sequence counter.
+         * @brief Inject one chunk directly into NativeMeshCore reassembly and wrap any completed message.
+         * @param mesh_core Synchronized mesh core adapter reference.
+         * @param source_identifier Originating node binary identifier.
+         * @param sequence_number Logical sequence counter.
          * @param chunk_index Zero-based chunk index.
-         * @param total_chunks Total chunks count in message.
-         * @param payload Chunk payload byte vector.
-         * @param subject Optional subject string for chunk zero.
-         * @param reliability_mode Reliability transport mode.
-         * @param stream_websocket_instance Stream instance pointer.
-         * @returns True if chunk was accepted, false otherwise.
+         * @param total_chunks Total expected chunk count.
+         * @param payload_data Pointer to chunk payload bytes.
+         * @param payload_size Byte length of chunk payload bytes.
+         * @param subject Optional Chunk zero subject string view.
+         * @param reliability_mode Reliability mode.
+         * @param timestamp_milliseconds Origin creation timestamp in milliseconds.
+         * @param stream_handle Associated stream handle.
+         * @param[out] accepted True if chunk passed validation and entered reassembly.
+         * @param current_time Monotonic clock timestamp.
+         * @param can_accept_completed True if reliable completion may assemble immediately.
+         * @returns Optional wrapped public Message on sequence completion, or std::nullopt.
          */
-        static bool inject_test_chunk(CommunicationManager &manager, NodeIdentifier const &source_identifier, uint64_t const sequence_number, uint32_t const chunk_index, uint32_t const total_chunks, std::vector<uint8_t> const &payload, std::optional<std::string> const &subject = std::nullopt, ReliabilityMode const reliability_mode = ReliabilityMode::RELIABLE, struct lws *stream_websocket_instance = nullptr)
+        [[nodiscard]] static std::optional<Message> process_chunk_direct(NativeMeshCore &mesh_core, NodeIdentifier const &source_identifier, uint64_t const sequence_number, uint32_t const chunk_index, uint32_t const total_chunks, uint8_t const *payload_data, std::size_t const payload_size, std::optional<std::string_view> const subject, ReliabilityMode const reliability_mode, int64_t const timestamp_milliseconds, core::TransportHandle const stream_handle, bool &accepted, std::chrono::steady_clock::time_point const current_time, bool const can_accept_completed = true)
         {
-            if (manager.m_mesh_engine.inbound_pipeline().drop_sequence_cache().contains(source_identifier, sequence_number))
+            std::string assembled_subject;
+            std::optional<core::AssembledMessageBuffer> leased_message = core::MeshCoreTestAccess::process_chunk_direct(mesh_core.core(), source_identifier, sequence_number, chunk_index, total_chunks, payload_data, payload_size, subject, reliability_mode, timestamp_milliseconds, stream_handle, accepted, current_time, assembled_subject, can_accept_completed);
+            if (!leased_message.has_value())
+                return std::nullopt;
+
+            return mesh_core.wrap_assembled_message(std::move(leased_message.value()), std::string_view(assembled_subject));
+        }
+
+        /**
+         * @brief Inject a test chunk directly into ingress processing and boundary staging queues.
+         * @param manager Target CommunicationManager instance.
+         * @param source_identifier Originating node identifier.
+         * @param sequence_number Logical sequence counter.
+         * @param chunk_index Zero-based chunk index.
+         * @param total_chunks Total chunk count in message.
+         * @param payload Chunk payload bytes.
+         * @param subject Optional topic subject string.
+         * @param reliability_mode Delivery reliability mode.
+         * @param stream_websocket_instance Stream handle override.
+         * @returns True if chunk was accepted cleanly.
+         */
+        static bool inject_test_chunk(CommunicationManager &manager, NodeIdentifier const &source_identifier, uint64_t const sequence_number, uint32_t const chunk_index, uint32_t const total_chunks, std::vector<uint8_t> const &payload, std::optional<std::string> const &subject = std::nullopt, ReliabilityMode const reliability_mode = ReliabilityMode::RELIABLE, core::TransportHandle const stream_websocket_instance = core::TransportHandle::INVALID)
+        {
+            if (manager.m_is_poll_active.load(std::memory_order_acquire) && !manager.is_poll_leader_thread() && (chunk_index == 0U) && (total_chunks == 1U))
+            {
+                std::shared_ptr<uint8_t const[]> payload_storage = nullptr;
+                if (!payload.empty())
+                {
+                    std::shared_ptr<uint8_t[]> buffer(new uint8_t[payload.size()]);
+                    std::memcpy(buffer.get(), payload.data(), payload.size());
+                    payload_storage = std::move(buffer);
+                }
+                int64_t const timestamp_milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(manager.now().time_since_epoch()).count();
+                Message staged_message{subject.value_or(std::string{}), source_identifier, timestamp_milliseconds, std::move(payload_storage), payload.size()};
+                {
+                    std::lock_guard<std::mutex> boundary_lock(manager.m_boundary_mutex);
+                    if (manager.m_staged_message.has_value())
+                    {
+                        manager.m_backpressure_inbound_queue.push_back(std::move(staged_message));
+                    }
+                    else
+                    {
+                        manager.m_staged_message = std::move(staged_message);
+                        manager.m_staged_during_current_poll.store(true, std::memory_order_release);
+                    }
+                }
+                manager.m_reactor.request_poll();
+                return true;
+            }
+
+            if (manager.m_mesh_core.core().is_sequence_dropped(source_identifier, sequence_number))
                 return false;
 
-            if ((reliability_mode == ReliabilityMode::UNRELIABLE) && (manager.m_arena.available_slots() == 0) && (manager.m_arena.current_heap_overflow_bytes() >= manager.m_arena.maximum_heap_overflow_bytes()))
+            core::MeshCoreTestAccess::ArenaStatistics const statistics = core::MeshCoreTestAccess::arena_statistics(manager.m_mesh_core.core());
+            if ((reliability_mode == ReliabilityMode::UNRELIABLE) && (statistics.available_slots == 0U) && (statistics.current_heap_overflow_bytes >= statistics.maximum_heap_overflow_bytes))
             {
-                manager.m_mesh_engine.inbound_pipeline().drop_sequence_cache().insert(source_identifier, sequence_number);
+                manager.m_mesh_core.core().record_dropped_sequence(source_identifier, sequence_number);
                 return false;
             }
 
-            if (manager.m_configuration.enable_ingress_saturation_drop() && (manager.m_arena.saturation_ratio() >= manager.m_configuration.ingress_saturation_drop_threshold()))
+            if (manager.m_configuration.enable_ingress_saturation_drop() && (statistics.saturation_ratio >= manager.m_configuration.ingress_saturation_drop_threshold()))
             {
-                if ((chunk_index > 0) && !manager.m_mesh_engine.inbound_pipeline().reassembly_manager().has_context(source_identifier, sequence_number))
+                if ((chunk_index > 0U) && !core::MeshCoreTestAccess::has_active_reassembly_context(manager.m_mesh_core.core(), source_identifier, sequence_number))
                     return false;
             }
 
             bool accepted = false;
-            auto const current_time = manager.now();
-            auto reassembly_result = manager.m_mesh_engine.inbound_pipeline().reassembly_manager().process_chunk(source_identifier, sequence_number, chunk_index, total_chunks, payload.data(), payload.size(), subject, reliability_mode, std::chrono::duration_cast<std::chrono::milliseconds>(current_time.time_since_epoch()).count(), stream_websocket_instance, accepted, current_time);
+            std::chrono::steady_clock::time_point const current_time = manager.now();
+            std::optional<std::string_view> const subject_view = (subject.has_value() ? std::optional<std::string_view>(subject.value()) : std::nullopt);
+            std::optional<Message> reassembly_result = CommunicationTestAccess::process_chunk_direct(manager.m_mesh_core, source_identifier, sequence_number, chunk_index, total_chunks, payload.data(), payload.size(), subject_view, reliability_mode, std::chrono::duration_cast<std::chrono::milliseconds>(current_time.time_since_epoch()).count(), stream_websocket_instance, accepted, current_time);
 
             if (!accepted)
             {
                 if (reliability_mode == ReliabilityMode::UNRELIABLE)
-                    manager.m_mesh_engine.inbound_pipeline().drop_sequence_cache().insert(source_identifier, sequence_number);
+                    manager.m_mesh_core.core().record_dropped_sequence(source_identifier, sequence_number);
                 return false;
             }
 
@@ -83,16 +250,16 @@ namespace sss::communication
             {
                 bool need_pause = false;
                 {
-                    std::lock_guard<std::mutex> staging_lock(manager.m_staging_mutex);
+                    std::lock_guard<std::mutex> boundary_lock(manager.m_boundary_mutex);
                     if (manager.m_staged_message.has_value())
                     {
-                        need_pause = (stream_websocket_instance != nullptr);
+                        need_pause = (stream_websocket_instance != core::TransportHandle::INVALID);
                         manager.m_backpressure_inbound_queue.push_back(std::move(reassembly_result.value()));
                     }
                     else
                     {
                         manager.m_staged_message = std::move(reassembly_result.value());
-                        manager.m_staged_during_current_poll = true;
+                        manager.m_staged_during_current_poll.store(true, std::memory_order_release);
                     }
                 }
                 if (need_pause)
@@ -103,19 +270,19 @@ namespace sss::communication
         }
 
         /**
-         * @brief Set next sequence number for testing extreme sequence varints.
-         * @param manager Reference to CommunicationManager instance.
-         * @param sequence_number Sequence number to set.
+         * @brief Override next broadcast sequence counter on MeshRouter.
+         * @param manager Target CommunicationManager instance.
+         * @param sequence_number Sequence value to store.
          */
         static void set_next_sequence_number(CommunicationManager &manager, uint64_t const sequence_number) noexcept
         {
-            manager.m_mesh_engine.m_outbound_pipeline.m_next_sequence_number.store(sequence_number, std::memory_order_relaxed);
+            manager.m_mesh_engine.router().m_next_sequence_number.store(sequence_number, std::memory_order_relaxed);
         }
 
         /**
-         * @brief Advance simulated monotonic clock for timeout testing.
-         * @param manager Reference to CommunicationManager instance.
-         * @param duration Milliseconds duration to advance.
+         * @brief Advance simulated monotonic clock offset for timeout tests.
+         * @param manager Target CommunicationManager instance.
+         * @param duration Offset increment in milliseconds.
          */
         static void advance_simulated_clock(CommunicationManager &manager, std::chrono::milliseconds const duration) noexcept
         {
@@ -123,130 +290,199 @@ namespace sss::communication
         }
 
         /**
-         * @brief Enqueue a message descriptor directly to outbound queue for testing.
-         * @param manager Reference to CommunicationManager instance.
-         * @param chunk Shared pointer to message descriptor.
-         * @returns True if enqueued, false if saturated.
+         * @brief Register active sequence chunks into MeshRouter's replay cache.
+         * @param manager Target CommunicationManager instance.
+         * @param sequence_number Sequence identifier.
+         * @param chunks Vector of chunk descriptors belonging to sequence_number.
          */
-        static bool push_outbound_chunk_for_testing(CommunicationManager &manager, std::shared_ptr<MessageDescriptor> const &chunk) noexcept
+        static void register_active_sequence(CommunicationManager &manager, uint64_t const sequence_number, std::vector<std::shared_ptr<MessageDescriptor>> const &chunks)
         {
-            return manager.m_mesh_engine.m_outbound_pipeline.m_outbound_queue.push(chunk);
+            manager.m_mesh_engine.active_sequences().register_sequence(sequence_number, chunks);
         }
 
         /**
-         * @brief Add a stream instance to the arena paused streams list for testing.
-         * @param manager Reference to CommunicationManager instance.
-         * @param stream_websocket_instance Stream instance to pause.
+         * @brief Check whether a sequence in ActiveSequenceStore has all expected chunks.
+         * @param manager Target CommunicationManager instance.
+         * @param sequence_number Sequence identifier.
+         * @returns True if complete.
          */
-        static void add_stream_arena_paused(CommunicationManager &manager, struct lws *stream_websocket_instance) noexcept
+        [[nodiscard]] static bool is_active_sequence_complete(CommunicationManager const &manager, uint64_t const sequence_number)
+        {
+            return manager.m_mesh_engine.active_sequences().is_complete(sequence_number);
+        }
+
+        /**
+         * @brief Clear all cached active replay sequences in ActiveSequenceStore.
+         * @param manager Target CommunicationManager instance.
+         */
+        static void clear_active_sequences(CommunicationManager &manager) noexcept
+        {
+            manager.m_mesh_engine.active_sequences().clear();
+        }
+
+        /**
+         * @brief Pause an ingress stream handle on NetworkReactor.
+         * @param manager Target CommunicationManager instance.
+         * @param stream_websocket_instance Stream handle to pause.
+         */
+        static void add_stream_arena_paused(CommunicationManager &manager, core::TransportHandle const stream_websocket_instance) noexcept
         {
             manager.m_reactor.pause_stream(stream_websocket_instance);
         }
 
         /**
-         * @brief Check whether a stream instance is currently registered in the arena paused streams list.
-         * @param manager Reference to CommunicationManager instance.
-         * @param stream_websocket_instance Stream instance to query.
-         * @returns True if paused, false otherwise.
+         * @brief Query whether a stream handle is currently paused on NetworkReactor.
+         * @param manager Target CommunicationManager instance.
+         * @param stream_websocket_instance Stream handle to query.
+         * @returns True if paused.
          */
-        [[nodiscard]] static bool is_stream_arena_paused(CommunicationManager const &manager, struct lws *stream_websocket_instance) noexcept
+        [[nodiscard]] static bool is_stream_arena_paused(CommunicationManager const &manager, core::TransportHandle const stream_websocket_instance) noexcept
         {
             return manager.m_reactor.is_stream_paused(stream_websocket_instance);
         }
 
         /**
          * @brief Add a pending reliable relay with deferred shared memory write for testing.
-         * @param manager Reference to CommunicationManager instance.
+         * @param manager Target CommunicationManager instance.
          * @param sequence_number Sequence number to assign.
-         * @param payload Payload data byte vector.
+         * @param payload Payload byte vector.
          * @param target_peer_identifier Target local shared memory peer identifier.
-         * @param source_websocket_instance Ingress source WebSocket instance pointer.
-         * @param needs_shared_memory_write Flag indicating if shared memory write is required.
+         * @param source_websocket_instance Ingress source handle.
+         * @param needs_shared_memory_write Deferred SHM write flag.
          */
-        static void add_test_pending_reliable_relay_deferred_shared_memory(CommunicationManager &manager, uint64_t const sequence_number, std::vector<uint8_t> const &payload, NodeIdentifier const &target_peer_identifier, struct lws *source_websocket_instance = nullptr, bool const needs_shared_memory_write = true)
+        static void add_test_pending_reliable_relay_deferred_shared_memory(CommunicationManager &manager, uint64_t const sequence_number, std::vector<uint8_t> const &payload, NodeIdentifier const &target_peer_identifier, core::TransportHandle const source_websocket_instance = core::TransportHandle::INVALID, bool const needs_shared_memory_write = true)
         {
-            std::lock_guard<std::recursive_mutex> session_lock(manager.m_mesh_engine.m_session_manager.session_store().mutex());
             MeshPendingReliableRelay relay;
             relay.source_websocket_instance = source_websocket_instance;
             relay.sequence_number = sequence_number;
-            relay.source_identifier = manager.m_node_identifier_bytes;
+            relay.source_identifier = manager.m_mesh_core.local_node_identifier();
             relay.subject = "test/deferred_shared_memory";
             relay.creation_time = manager.now();
             relay.needs_shared_memory_write = needs_shared_memory_write;
             relay.deferred_shared_memory_target_peers.push_back(target_peer_identifier);
             relay.deferred_payload_storage = std::make_shared<std::vector<uint8_t>>(payload);
-            manager.m_mesh_engine.m_outbound_pipeline.m_relay_router.pending_reliable_relays().push_back(std::move(relay));
+            manager.m_mesh_engine.router().pending_reliable_relays().push_back(std::move(relay));
         }
 
         /**
-         * @brief Lookup source identifier for a pending reliable relay by sequence number.
-         * @param manager Reference to CommunicationManager instance.
-         * @param sequence_number Sequence number to query.
-         * @returns Optional containing node identifier.
+         * @brief Lookup originating node identifier for a pending reliable relay by sequence number.
+         * @param manager Target CommunicationManager instance.
+         * @param sequence_number Sequence number to find.
+         * @returns Optional source NodeIdentifier.
          */
         [[nodiscard]] static std::optional<NodeIdentifier> lookup_pending_reliable_relay_source_identifier(CommunicationManager const &manager, uint64_t const sequence_number) noexcept
         {
-            std::lock_guard<std::recursive_mutex> session_lock(manager.m_mesh_engine.m_session_manager.session_store().mutex());
-            for (auto const &pending_relay : manager.m_mesh_engine.m_outbound_pipeline.m_relay_router.pending_reliable_relays())
+            for (MeshPendingReliableRelay const &pending_relay : manager.m_mesh_engine.router().pending_reliable_relays())
                 if (pending_relay.sequence_number == sequence_number)
                     return pending_relay.source_identifier;
             return std::nullopt;
         }
 
         /**
-         * @brief Count of sequences in strict pending buffer.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Number of sequences tracked.
+         * @brief Query strict pending sequence count in NativeMeshCore.
+         * @param manager Target CommunicationManager instance.
+         * @returns Strict pending sequence count.
          */
         [[nodiscard]] static std::size_t strict_pending_sequences_count(CommunicationManager const &manager) noexcept
         {
-            return manager.m_mesh_engine.inbound_pipeline().reassembly_manager().strict_pending_sequence_count();
+            return core::MeshCoreTestAccess::strict_pending_sequence_count(manager.m_mesh_core.core());
         }
 
         /**
-         * @brief Access the drop sequence cache table.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to SequenceCacheTable.
+         * @brief Query connected handshake-completed peer count on a CommunicationManager.
+         * @param manager Target CommunicationManager instance.
+         * @returns Connected peer session count.
          */
-        [[nodiscard]] static SequenceCacheTable &drop_table(CommunicationManager &manager) noexcept
+        [[nodiscard]] static std::size_t connected_peers_count(CommunicationManager const &manager) noexcept
         {
-            return manager.m_mesh_engine.inbound_pipeline().drop_sequence_cache();
+            return manager.connected_peers_count();
         }
 
         /**
-         * @brief Access the deduplication sequence cache table.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to SequenceCacheTable.
+         * @brief Query cumulative shared memory messages received on a CommunicationManager.
+         * @param manager Target CommunicationManager instance.
+         * @returns Total shared memory messages received.
          */
-        [[nodiscard]] static SequenceCacheTable &deduplication_cache(CommunicationManager &manager) noexcept
+        [[nodiscard]] static uint64_t total_shared_memory_messages_received(CommunicationManager const &manager) noexcept
         {
-            return manager.m_mesh_engine.inbound_pipeline().deduplication_sequence_cache();
+            return manager.total_shared_memory_messages_received();
         }
 
         /**
-         * @brief Access the reassembly manager.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to ReassemblyManager.
+         * @brief Query private arena utilization statistics for a CommunicationManager.
+         * @param manager Target CommunicationManager instance.
+         * @returns ArenaStatistics snapshot.
          */
-        [[nodiscard]] static ReassemblyManager &reassembly_manager(CommunicationManager &manager) noexcept
+        [[nodiscard]] static core::MeshCoreTestAccess::ArenaStatistics arena_statistics(CommunicationManager const &manager) noexcept
         {
-            return manager.m_mesh_engine.inbound_pipeline().reassembly_manager();
+            return core::MeshCoreTestAccess::arena_statistics(manager.m_mesh_core.core());
         }
 
         /**
-         * @brief Access the stream frame decoder.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to StreamFrameDecoder.
+         * @brief Query private arena utilization statistics for a NativeMeshCore adapter.
+         * @param mesh_core Target NativeMeshCore instance.
+         * @returns ArenaStatistics snapshot.
          */
-        [[nodiscard]] static StreamFrameDecoder &stream_frame_decoder(CommunicationManager &manager) noexcept
+        [[nodiscard]] static core::MeshCoreTestAccess::ArenaStatistics arena_statistics(NativeMeshCore const &mesh_core) noexcept
         {
-            return manager.m_mesh_engine.inbound_pipeline().stream_frame_decoder();
+            return core::MeshCoreTestAccess::arena_statistics(mesh_core.core());
         }
 
         /**
-         * @brief Access the shared memory manager pointer.
-         * @param manager Const reference to CommunicationManager instance.
-         * @returns Pointer to SharedMemoryManager.
+         * @brief Query available pooled MessageDescriptor count on NativeMeshCore.
+         * @param mesh_core Target NativeMeshCore instance.
+         * @returns Available pooled descriptor count.
+         */
+        [[nodiscard]] static std::size_t available_descriptors_count(NativeMeshCore const &mesh_core) noexcept
+        {
+            return mesh_core.available_descriptors_count();
+        }
+
+        /**
+         * @brief Query total preallocated MessageDescriptor pool capacity on NativeMeshCore.
+         * @param mesh_core Target NativeMeshCore instance.
+         * @returns Configured descriptor pool capacity.
+         */
+        [[nodiscard]] static std::size_t descriptor_pool_capacity(NativeMeshCore const &mesh_core) noexcept
+        {
+            return mesh_core.descriptor_pool_capacity();
+        }
+
+        /**
+         * @brief Access mutable NativeMeshCore.
+         * @param manager Target CommunicationManager instance.
+         * @returns Reference to NativeMeshCore.
+         */
+        [[nodiscard]] static NativeMeshCore &mesh_core(CommunicationManager &manager) noexcept
+        {
+            return manager.m_mesh_core;
+        }
+
+        /**
+         * @brief Access constant NativeMeshCore.
+         * @param manager Target CommunicationManager instance.
+         * @returns Const reference to NativeMeshCore.
+         */
+        [[nodiscard]] static NativeMeshCore const &mesh_core(CommunicationManager const &manager) noexcept
+        {
+            return manager.m_mesh_core;
+        }
+
+        /**
+         * @brief Acquire a scoped raw wire lease from NativeMeshCore for arena pressure tests.
+         * @param manager Target CommunicationManager instance.
+         * @param required_bytes Requested byte size.
+         * @returns ScopedTestBufferLease guard.
+         */
+        [[nodiscard]] static ScopedTestBufferLease acquire_test_buffer_lease(CommunicationManager &manager, std::size_t const required_bytes = 0U)
+        {
+            return ScopedTestBufferLease(&manager.m_mesh_core, manager.m_mesh_core.core().acquire_buffer(required_bytes));
+        }
+
+        /**
+         * @brief Access SharedMemoryManager pointer.
+         * @param manager Target CommunicationManager instance.
+         * @returns Pointer to SharedMemoryManager, or nullptr.
          */
         [[nodiscard]] static SharedMemoryManager *shared_memory_manager(CommunicationManager const &manager) noexcept
         {
@@ -254,8 +490,18 @@ namespace sss::communication
         }
 
         /**
-         * @brief Access the configuration instance.
-         * @param manager Const reference to CommunicationManager instance.
+         * @brief Access SharedMemorySignalChannel pointer.
+         * @param manager Target CommunicationManager instance.
+         * @returns Pointer to SharedMemorySignalChannel, or nullptr.
+         */
+        [[nodiscard]] static SharedMemorySignalChannel *shared_memory_signal_channel(CommunicationManager const &manager) noexcept
+        {
+            return manager.m_shared_memory_signal_channel.get();
+        }
+
+        /**
+         * @brief Access Configuration instance.
+         * @param manager Target CommunicationManager instance.
          * @returns Const reference to Configuration.
          */
         [[nodiscard]] static Configuration const &configuration(CommunicationManager const &manager) noexcept
@@ -264,9 +510,9 @@ namespace sss::communication
         }
 
         /**
-         * @brief Access the TLS credentials instance.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to TransportLayerSecurityCertificate.
+         * @brief Access TransportLayerSecurityCertificate on reactor.
+         * @param manager Target CommunicationManager instance.
+         * @returns Mutable reference to TransportLayerSecurityCertificate.
          */
         [[nodiscard]] static TransportLayerSecurityCertificate &tls_credentials(CommunicationManager &manager) noexcept
         {
@@ -274,8 +520,8 @@ namespace sss::communication
         }
 
         /**
-         * @brief Access the network reactor instance.
-         * @param manager Reference to CommunicationManager instance.
+         * @brief Access mutable NetworkReactor.
+         * @param manager Target CommunicationManager instance.
          * @returns Reference to NetworkReactor.
          */
         [[nodiscard]] static NetworkReactor &network_reactor(CommunicationManager &manager) noexcept
@@ -284,8 +530,8 @@ namespace sss::communication
         }
 
         /**
-         * @brief Access the network reactor instance (const overload).
-         * @param manager Const reference to CommunicationManager instance.
+         * @brief Access constant NetworkReactor.
+         * @param manager Target CommunicationManager instance.
          * @returns Const reference to NetworkReactor.
          */
         [[nodiscard]] static NetworkReactor const &network_reactor(CommunicationManager const &manager) noexcept
@@ -294,8 +540,8 @@ namespace sss::communication
         }
 
         /**
-         * @brief Access the mesh engine instance.
-         * @param manager Reference to CommunicationManager instance.
+         * @brief Access mutable MeshEngine.
+         * @param manager Target CommunicationManager instance.
          * @returns Reference to MeshEngine.
          */
         [[nodiscard]] static MeshEngine &mesh_engine(CommunicationManager &manager) noexcept
@@ -304,8 +550,8 @@ namespace sss::communication
         }
 
         /**
-         * @brief Access the mesh engine instance (const overload).
-         * @param manager Const reference to CommunicationManager instance.
+         * @brief Access constant MeshEngine.
+         * @param manager Target CommunicationManager instance.
          * @returns Const reference to MeshEngine.
          */
         [[nodiscard]] static MeshEngine const &mesh_engine(CommunicationManager const &manager) noexcept
@@ -314,69 +560,79 @@ namespace sss::communication
         }
 
         /**
-         * @brief Access the network reactor instance via websocket alias.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to NetworkReactor.
+         * @brief Access mutable MeshRouter.
+         * @param manager Target CommunicationManager instance.
+         * @returns Reference to MeshRouter.
          */
-        [[nodiscard]] static NetworkReactor &websocket_reactor(CommunicationManager &manager) noexcept
+        [[nodiscard]] static MeshRouter &mesh_router(CommunicationManager &manager) noexcept
         {
-            return manager.m_reactor;
+            return manager.m_mesh_engine.router();
         }
 
         /**
-         * @brief Access the network reactor instance via websocket alias (const overload).
-         * @param manager Const reference to CommunicationManager instance.
-         * @returns Const reference to NetworkReactor.
+         * @brief Access constant MeshRouter.
+         * @param manager Target CommunicationManager instance.
+         * @returns Const reference to MeshRouter.
          */
-        [[nodiscard]] static NetworkReactor const &websocket_reactor(CommunicationManager const &manager) noexcept
+        [[nodiscard]] static MeshRouter const &mesh_router(CommunicationManager const &manager) noexcept
         {
-            return manager.m_reactor;
+            return manager.m_mesh_engine.router();
         }
 
         /**
-         * @brief Access the memory arena instance.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to MemoryArena.
+         * @brief Access mutable ActiveSequenceStore.
+         * @param manager Target CommunicationManager instance.
+         * @returns Reference to ActiveSequenceStore.
          */
-        [[nodiscard]] static MemoryArena &arena(CommunicationManager &manager) noexcept
+        [[nodiscard]] static ActiveSequenceStore &active_sequences(CommunicationManager &manager) noexcept
         {
-            return manager.m_arena;
+            return manager.m_mesh_engine.active_sequences();
         }
 
         /**
-         * @brief Access the central registry instance.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to CentralRegistry.
+         * @brief Access mutable PeerTransmitter.
+         * @param manager Target CommunicationManager instance.
+         * @returns Reference to PeerTransmitter.
          */
-        [[nodiscard]] static CentralRegistry &central_registry(CommunicationManager &manager) noexcept
+        [[nodiscard]] static PeerTransmitter &peer_transmitter(CommunicationManager &manager) noexcept
         {
-            return manager.m_mesh_engine.m_outbound_pipeline.central_registry();
+            return manager.m_mesh_engine.transmitter();
         }
 
         /**
-         * @brief Access the active peer sessions map.
-         * @param manager Const reference to CommunicationManager instance.
-         * @returns Const reference to peer sessions map.
+         * @brief Access mutable MeshSessionManager.
+         * @param manager Target CommunicationManager instance.
+         * @returns Reference to MeshSessionManager.
          */
-        [[nodiscard]] static std::unordered_map<struct lws *, std::unique_ptr<PeerSession>> const &peer_sessions(CommunicationManager const &manager) noexcept
+        [[nodiscard]] static MeshSessionManager &peer_session_manager(CommunicationManager &manager) noexcept
         {
-            return manager.m_mesh_engine.m_session_manager.session_store().sessions();
+            return manager.m_mesh_engine.session_manager();
         }
 
         /**
-         * @brief Set the local binary node identifier bytes.
-         * @param manager Reference to CommunicationManager instance.
-         * @param identifier Binary node identifier array.
+         * @brief Access read-only list of active PeerSession pointers.
+         * @param manager Target CommunicationManager instance.
+         * @returns Const reference to session vector.
+         */
+        [[nodiscard]] static std::vector<std::unique_ptr<PeerSession>> const &peer_sessions(CommunicationManager const &manager) noexcept
+        {
+            return manager.m_mesh_engine.session_store().sessions();
+        }
+
+        /**
+         * @brief Override local 16-byte node identifier bytes on NativeMeshCore.
+         * @param manager Target CommunicationManager instance.
+         * @param identifier New binary node identifier.
          */
         static void set_node_identifier_bytes(CommunicationManager &manager, NodeIdentifier const &identifier) noexcept
         {
-            manager.m_node_identifier_bytes = identifier;
+            manager.m_mesh_core.set_local_node_identifier(identifier);
         }
 
         /**
-         * @brief Get the current monotonic timestamp including simulated clock offset.
-         * @param manager Const reference to CommunicationManager instance.
-         * @returns Monotonic timestamp.
+         * @brief Return current steady clock timestamp including simulated test offset.
+         * @param manager Target CommunicationManager instance.
+         * @returns Current monotonic timestamp.
          */
         [[nodiscard]] static std::chrono::steady_clock::time_point now(CommunicationManager const &manager) noexcept
         {
@@ -384,118 +640,8 @@ namespace sss::communication
         }
 
         /**
-         * @brief Access the mesh session manager from MeshEngine.
-         * @param engine Reference to MeshEngine instance.
-         * @returns Reference to MeshSessionManager.
-         */
-        [[nodiscard]] static MeshSessionManager &session_manager(MeshEngine &engine) noexcept
-        {
-            return engine.m_session_manager;
-        }
-
-        /**
-         * @brief Access the inbound message pipeline from MeshEngine.
-         * @param engine Reference to MeshEngine instance.
-         * @returns Reference to InboundMessagePipeline.
-         */
-        [[nodiscard]] static InboundMessagePipeline &inbound_pipeline(MeshEngine &engine) noexcept
-        {
-            return engine.m_inbound_pipeline;
-        }
-
-        /**
-         * @brief Access the inbound message pipeline from MeshEngine (const overload).
-         * @param engine Const reference to MeshEngine instance.
-         * @returns Const reference to InboundMessagePipeline.
-         */
-        [[nodiscard]] static InboundMessagePipeline const &inbound_pipeline(MeshEngine const &engine) noexcept
-        {
-            return engine.m_inbound_pipeline;
-        }
-
-        /**
-         * @brief Access the outbound broadcast pipeline from MeshEngine.
-         * @param engine Reference to MeshEngine instance.
-         * @returns Reference to OutboundBroadcastPipeline.
-         */
-        [[nodiscard]] static OutboundBroadcastPipeline &outbound_pipeline(MeshEngine &engine) noexcept
-        {
-            return engine.m_outbound_pipeline;
-        }
-
-        /**
-         * @brief Access the outbound broadcast pipeline from MeshEngine (const overload).
-         * @param engine Const reference to MeshEngine instance.
-         * @returns Const reference to OutboundBroadcastPipeline.
-         */
-        [[nodiscard]] static OutboundBroadcastPipeline const &outbound_pipeline(MeshEngine const &engine) noexcept
-        {
-            return engine.m_outbound_pipeline;
-        }
-
-        /**
-         * @brief Access the peer session manager from CommunicationManager.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to MeshSessionManager.
-         */
-        [[nodiscard]] static MeshSessionManager &peer_session_manager(CommunicationManager &manager) noexcept
-        {
-            return manager.m_mesh_engine.m_session_manager;
-        }
-
-        /**
-         * @brief Access the peer session manager from CommunicationManager (const overload).
-         * @param manager Const reference to CommunicationManager instance.
-         * @returns Const reference to MeshSessionManager.
-         */
-        [[nodiscard]] static MeshSessionManager const &peer_session_manager(CommunicationManager const &manager) noexcept
-        {
-            return manager.m_mesh_engine.m_session_manager;
-        }
-
-        /**
-         * @brief Access the inbound message pipeline from CommunicationManager.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to InboundMessagePipeline.
-         */
-        [[nodiscard]] static InboundMessagePipeline &ingress_processor(CommunicationManager &manager) noexcept
-        {
-            return manager.m_mesh_engine.m_inbound_pipeline;
-        }
-
-        /**
-         * @brief Access the inbound message pipeline from CommunicationManager (const overload).
-         * @param manager Const reference to CommunicationManager instance.
-         * @returns Const reference to InboundMessagePipeline.
-         */
-        [[nodiscard]] static InboundMessagePipeline const &ingress_processor(CommunicationManager const &manager) noexcept
-        {
-            return manager.m_mesh_engine.m_inbound_pipeline;
-        }
-
-        /**
-         * @brief Access the outbound broadcast pipeline from CommunicationManager.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to OutboundBroadcastPipeline.
-         */
-        [[nodiscard]] static OutboundBroadcastPipeline &outbound_pipeline(CommunicationManager &manager) noexcept
-        {
-            return manager.m_mesh_engine.m_outbound_pipeline;
-        }
-
-        /**
-         * @brief Access the outbound broadcast pipeline from CommunicationManager (const overload).
-         * @param manager Const reference to CommunicationManager instance.
-         * @returns Const reference to OutboundBroadcastPipeline.
-         */
-        [[nodiscard]] static OutboundBroadcastPipeline const &outbound_pipeline(CommunicationManager const &manager) noexcept
-        {
-            return manager.m_mesh_engine.m_outbound_pipeline;
-        }
-
-        /**
-         * @brief Access the scheduled event manager from CommunicationManager.
-         * @param manager Reference to CommunicationManager instance.
+         * @brief Access mutable ScheduledEventManager.
+         * @param manager Target CommunicationManager instance.
          * @returns Reference to ScheduledEventManager.
          */
         [[nodiscard]] static utility::ScheduledEventManager &scheduled_event_manager(CommunicationManager &manager) noexcept
@@ -504,102 +650,40 @@ namespace sss::communication
         }
 
         /**
-         * @brief Access the scheduled event manager from CommunicationManager (const overload).
-         * @param manager Const reference to CommunicationManager instance.
-         * @returns Const reference to ScheduledEventManager.
+         * @brief Access mutable TransportServices bundle.
+         * @param manager Target CommunicationManager instance.
+         * @returns Reference to TransportServices.
          */
-        [[nodiscard]] static utility::ScheduledEventManager const &scheduled_event_manager(CommunicationManager const &manager) noexcept
-        {
-            return manager.m_scheduled_event_manager;
-        }
-
-        /**
-         * @brief Access the shared transport context from CommunicationManager.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to SharedTransportContext.
-         */
-        [[nodiscard]] static SharedTransportContext &transport_context(CommunicationManager &manager) noexcept
+        [[nodiscard]] static TransportServices &transport_context(CommunicationManager &manager) noexcept
         {
             return manager.m_transport_context;
         }
 
         /**
-         * @brief Access the shared transport context from CommunicationManager (const overload).
-         * @param manager Const reference to CommunicationManager instance.
-         * @returns Const reference to SharedTransportContext.
-         */
-        [[nodiscard]] static SharedTransportContext const &transport_context(CommunicationManager const &manager) noexcept
-        {
-            return manager.m_transport_context;
-        }
-
-        /**
-         * @brief Access the recursive session mutex from CommunicationManager.
-         * @param manager Const reference to CommunicationManager instance.
-         * @returns Reference to recursive mutex.
-         */
-        [[nodiscard]] static std::recursive_mutex &session_mutex(CommunicationManager const &manager) noexcept
-        {
-            return manager.m_mesh_engine.m_session_manager.session_store().mutex();
-        }
-
-        /**
-         * @brief Access the outbound lock-free queue from CommunicationManager.
-         * @param manager Reference to CommunicationManager instance.
-         * @returns Reference to outbound queue.
-         */
-        [[nodiscard]] static MultiProducerMultiConsumerQueue<std::shared_ptr<MessageDescriptor>> &outbound_queue(CommunicationManager &manager) noexcept
-        {
-            return manager.m_mesh_engine.m_outbound_pipeline.m_outbound_queue;
-        }
-
-        /**
-         * @brief Access the message descriptor pool from CommunicationManager.
-         * @param manager Const reference to CommunicationManager instance.
-         * @returns Const reference to shared pointer holding MessageDescriptorPool.
-         */
-        [[nodiscard]] static std::shared_ptr<MessageDescriptorPool> const &descriptor_pool(CommunicationManager const &manager) noexcept
-        {
-            return manager.m_mesh_engine.m_outbound_pipeline.m_descriptor_pool;
-        }
-
-        /**
-         * @brief Count pending reliable relays in the relay router.
-         * @param manager Const reference to CommunicationManager instance.
-         * @returns Number of pending reliable relays.
+         * @brief Count pending reliable relays inside MeshRouter.
+         * @param manager Target CommunicationManager instance.
+         * @returns Pending reliable relay count.
          */
         [[nodiscard]] static std::size_t pending_reliable_relays_count(CommunicationManager const &manager) noexcept
         {
-            std::lock_guard<std::recursive_mutex> session_lock(manager.m_mesh_engine.m_session_manager.session_store().mutex());
-            return manager.m_mesh_engine.m_outbound_pipeline.m_relay_router.pending_reliable_relays().size();
+            return manager.m_mesh_engine.router().pending_reliable_relays().size();
         }
 
         /**
-         * @brief Trigger immediate draining of pending reliable relays.
-         * @param manager Reference to CommunicationManager instance.
+         * @brief Trigger immediate draining of pending reliable relays inside MeshRouter.
+         * @param manager Target CommunicationManager instance.
          */
         static void drain_pending_reliable_relays_now(CommunicationManager &manager) noexcept
         {
-            manager.m_mesh_engine.outbound_pipeline().drain_pending_reliable_relays();
+            manager.m_mesh_engine.router().drain_pending_reliable_relays();
         }
 
         /**
-         * @brief Lookup the subject string for a tracked outbound sequence number.
-         * @param manager Const reference to CommunicationManager instance.
-         * @param sequence_number Sequence number to query.
-         * @returns Optional containing subject string if found.
+         * @brief Simulate transport connection teardown for testing.
+         * @param manager Target CommunicationManager instance.
+         * @param websocket_instance Transport handle to destroy.
          */
-        [[nodiscard]] static std::optional<std::string> lookup_sequence_subject(CommunicationManager const &manager, uint64_t const sequence_number) noexcept
-        {
-            return manager.m_mesh_engine.outbound_pipeline().lookup_sequence_subject(sequence_number);
-        }
-
-        /**
-         * @brief Simulate connection or stream destruction for testing.
-         * @param manager Reference to CommunicationManager instance.
-         * @param websocket_instance Destroyed instance pointer.
-         */
-        static void handle_destroy(CommunicationManager &manager, struct lws *websocket_instance)
+        static void handle_destroy(CommunicationManager &manager, core::TransportHandle const websocket_instance)
         {
             manager.m_mesh_engine.on_connection_destroyed(websocket_instance);
             manager.m_reactor.disconnect(websocket_instance);
@@ -607,509 +691,94 @@ namespace sss::communication
     };
 
     /**
-     * @brief Test-only extension subclass of CommunicationManager providing test fixture methods.
+     * @brief Test-only extension subclass of CommunicationManager providing concise member accessors.
      */
     class TestCommunicationManager : public CommunicationManager
     {
     public:
         using CommunicationManager::CommunicationManager;
 
-        /**
-         * @brief Access the memory arena instance.
-         * @returns Reference to MemoryArena.
-         */
-        [[nodiscard]] MemoryArena &arena() noexcept
+        [[nodiscard]] NativeMeshCore &mesh_core() noexcept
         {
-            return CommunicationTestAccess::arena(*this);
+            return CommunicationTestAccess::mesh_core(*this);
         }
 
-        /**
-         * @brief Access the central registry instance.
-         * @returns Reference to CentralRegistry.
-         */
-        [[nodiscard]] CentralRegistry &central_registry() noexcept
+        [[nodiscard]] NativeMeshCore const &mesh_core() const noexcept
         {
-            return CommunicationTestAccess::central_registry(*this);
+            return CommunicationTestAccess::mesh_core(*this);
         }
 
-        /**
-         * @brief Access the active peer sessions map.
-         * @returns Const reference to peer sessions map.
-         */
-        [[nodiscard]] std::unordered_map<struct lws *, std::unique_ptr<PeerSession>> const &peer_sessions() const noexcept
-        {
-            return CommunicationTestAccess::peer_sessions(*this);
-        }
-
-        /**
-         * @brief Set the local binary node identifier bytes.
-         * @param identifier Binary node identifier array.
-         */
-        void set_node_identifier_bytes(NodeIdentifier const &identifier) noexcept
-        {
-            CommunicationTestAccess::set_node_identifier_bytes(*this, identifier);
-        }
-
-        /**
-         * @brief Get the current monotonic timestamp including simulated clock offset.
-         * @returns Monotonic timestamp.
-         */
-        [[nodiscard]] std::chrono::steady_clock::time_point now() const noexcept
-        {
-            return CommunicationTestAccess::now(*this);
-        }
-
-        /**
-         * @brief Register a mock peer session for testing.
-         * @param websocket_instance Mock connection instance pointer.
-         * @param address Mock peer address string.
-         * @param is_outbound Outbound direction flag.
-         * @param limit Directional subject limit configuration.
-         * @returns Pointer to created PeerSession.
-         */
-        PeerSession *register_mock_peer(struct lws *websocket_instance, std::string const &address, bool const is_outbound, PeerLimit const &limit = PeerLimit{})
-        {
-            return CommunicationTestAccess::register_mock_peer(*this, websocket_instance, address, is_outbound, limit);
-        }
-
-        /**
-         * @brief Inject a frame chunk directly into ingress processing for unit testing.
-         * @param source_identifier Originating node identifier.
-         * @param sequence_number Message sequence counter.
-         * @param chunk_index Zero-based chunk index.
-         * @param total_chunks Total chunks count in message.
-         * @param payload Chunk payload byte vector.
-         * @param subject Optional subject string for chunk zero.
-         * @param reliability_mode Reliability transport mode.
-         * @param stream_websocket_instance Stream instance pointer.
-         * @returns True if chunk was accepted, false otherwise.
-         */
-        bool inject_test_chunk(NodeIdentifier const &source_identifier, uint64_t const sequence_number, uint32_t const chunk_index, uint32_t const total_chunks, std::vector<uint8_t> const &payload, std::optional<std::string> const &subject = std::nullopt, ReliabilityMode const reliability_mode = ReliabilityMode::RELIABLE, struct lws *stream_websocket_instance = nullptr)
-        {
-            return CommunicationTestAccess::inject_test_chunk(*this, source_identifier, sequence_number, chunk_index, total_chunks, payload, subject, reliability_mode, stream_websocket_instance);
-        }
-
-        /**
-         * @brief Advance simulated monotonic clock for timeout testing.
-         * @param duration Milliseconds duration to advance.
-         */
-        void advance_simulated_clock(std::chrono::milliseconds const duration) noexcept
-        {
-            CommunicationTestAccess::advance_simulated_clock(*this, duration);
-        }
-
-        /**
-         * @brief Set next sequence number for testing extreme sequence varints.
-         * @param sequence_number Sequence number to set.
-         */
-        void set_next_sequence_number(uint64_t const sequence_number) noexcept
-        {
-            CommunicationTestAccess::set_next_sequence_number(*this, sequence_number);
-        }
-
-        /**
-         * @brief Enqueue a message descriptor directly to outbound queue for testing.
-         * @param chunk Shared pointer to message descriptor.
-         * @returns True if enqueued, false if saturated.
-         */
-        bool push_outbound_chunk_for_testing(std::shared_ptr<MessageDescriptor> const &chunk) noexcept
-        {
-            return CommunicationTestAccess::push_outbound_chunk_for_testing(*this, chunk);
-        }
-
-        /**
-         * @brief Check whether a stream instance is currently registered in the arena paused streams list.
-         * @param stream_websocket_instance Stream instance to query.
-         * @returns True if paused, false otherwise.
-         */
-        [[nodiscard]] bool is_stream_arena_paused(struct lws *stream_websocket_instance) const noexcept
-        {
-            return CommunicationTestAccess::is_stream_arena_paused(*this, stream_websocket_instance);
-        }
-
-        /**
-         * @brief Add a stream instance to the arena paused streams list for testing.
-         * @param stream_websocket_instance Stream instance to pause.
-         */
-        void add_stream_arena_paused(struct lws *stream_websocket_instance) noexcept
-        {
-            CommunicationTestAccess::add_stream_arena_paused(*this, stream_websocket_instance);
-        }
-
-        /**
-         * @brief Add a pending reliable relay with deferred shared memory write for testing.
-         * @param sequence_number Sequence number to assign.
-         * @param payload Payload data byte vector.
-         * @param target_peer_identifier Target local shared memory peer identifier.
-         * @param source_websocket_instance Ingress source WebSocket instance pointer.
-         * @param needs_shared_memory_write Flag indicating if shared memory write is required.
-         */
-        void add_test_pending_reliable_relay_deferred_shared_memory(uint64_t const sequence_number, std::vector<uint8_t> const &payload, NodeIdentifier const &target_peer_identifier, struct lws *source_websocket_instance = nullptr, bool const needs_shared_memory_write = true)
-        {
-            CommunicationTestAccess::add_test_pending_reliable_relay_deferred_shared_memory(*this, sequence_number, payload, target_peer_identifier, source_websocket_instance, needs_shared_memory_write);
-        }
-
-        /**
-         * @brief Lookup source identifier for a pending reliable relay by sequence number.
-         * @param sequence_number Sequence number to query.
-         * @returns Optional containing node identifier.
-         */
-        [[nodiscard]] std::optional<NodeIdentifier> lookup_pending_reliable_relay_source_identifier(uint64_t const sequence_number) const noexcept
-        {
-            return CommunicationTestAccess::lookup_pending_reliable_relay_source_identifier(*this, sequence_number);
-        }
-
-        /**
-         * @brief Count of sequences in strict pending buffer.
-         * @returns Number of sequences tracked.
-         */
-        [[nodiscard]] std::size_t strict_pending_sequences_count() const noexcept
-        {
-            return CommunicationTestAccess::strict_pending_sequences_count(*this);
-        }
-
-        /**
-         * @brief Access the drop sequence cache table.
-         * @returns Reference to SequenceCacheTable.
-         */
-        [[nodiscard]] SequenceCacheTable &drop_table() noexcept
-        {
-            return CommunicationTestAccess::drop_table(*this);
-        }
-
-        /**
-         * @brief Access the deduplication sequence cache table.
-         * @returns Reference to SequenceCacheTable.
-         */
-        [[nodiscard]] SequenceCacheTable &deduplication_cache() noexcept
-        {
-            return CommunicationTestAccess::deduplication_cache(*this);
-        }
-
-        /**
-         * @brief Access the reassembly manager.
-         * @returns Reference to ReassemblyManager.
-         */
-        [[nodiscard]] ReassemblyManager &reassembly_manager() noexcept
-        {
-            return CommunicationTestAccess::reassembly_manager(*this);
-        }
-
-        /**
-         * @brief Access the stream frame decoder.
-         * @returns Reference to StreamFrameDecoder.
-         */
-        [[nodiscard]] StreamFrameDecoder &stream_frame_decoder() noexcept
-        {
-            return CommunicationTestAccess::stream_frame_decoder(*this);
-        }
-
-        /**
-         * @brief Send an acknowledgment frame to a peer session.
-         * @param websocket_instance Target connection instance pointer.
-         * @param sequence_number Sequence number to acknowledge.
-         * @param origin_identifier Originating node identifier.
-         */
-        void send_acknowledgment(struct lws *websocket_instance, uint64_t const sequence_number, NodeIdentifier const &origin_identifier = NodeIdentifier{})
-        {
-            this->mesh_engine().outbound_pipeline().relay_router().send_acknowledgment(websocket_instance, sequence_number, origin_identifier);
-        }
-
-        /**
-         * @brief Handle peer writable readiness callback.
-         * @param websocket_instance Connection instance pointer.
-         */
-        void handle_writable(struct lws *websocket_instance)
-        {
-            this->mesh_engine().on_peer_writable(websocket_instance);
-        }
-
-        /**
-         * @brief Process raw incoming wire payload bytes.
-         * @param websocket_instance Connection instance pointer.
-         * @param inbound_data Pointer to raw incoming bytes.
-         * @param payload_length Length of incoming payload in bytes.
-         */
-        void handle_incoming_payload(struct lws *websocket_instance, uint8_t const *inbound_data, std::size_t const payload_length)
-        {
-            this->mesh_engine().inbound_pipeline().ingress_dispatcher().handle_incoming_payload(websocket_instance, inbound_data, payload_length);
-        }
-
-        /**
-         * @brief Process a decoded incoming protobuf frame.
-         * @param websocket_instance Session connection instance pointer.
-         * @param session Pointer to PeerSession.
-         * @param frame_data Pointer to decoded protobuf payload bytes.
-         * @param frame_length Length of protobuf payload in bytes.
-         * @param raw_wire_data Pointer to full wire frame including varint prefix.
-         * @param raw_wire_length Length of full wire frame in bytes.
-         * @param bytes_consumed Number of bytes consumed by varint prefix.
-         * @param stream_websocket_instance Dedicated child stream instance pointer.
-         * @returns True if frame processed without fatal violation, false otherwise.
-         */
-        bool process_incoming_frame(struct lws *websocket_instance, PeerSession *session, uint8_t const *frame_data, std::size_t const frame_length, uint8_t const *raw_wire_data, std::size_t const raw_wire_length, std::size_t const bytes_consumed, struct lws *stream_websocket_instance = nullptr)
-        {
-            return this->mesh_engine().inbound_pipeline().ingress_dispatcher().process_incoming_frame(websocket_instance, session, frame_data, frame_length, raw_wire_data, raw_wire_length, bytes_consumed, stream_websocket_instance);
-        }
-
-        /**
-         * @brief Disconnect a peer session and purge associated state.
-         * @param websocket_instance Connection instance pointer.
-         */
-        void disconnect_peer(struct lws *websocket_instance)
-        {
-            this->mesh_engine().disconnect_peer(websocket_instance);
-        }
-
-        /**
-         * @brief Send a handshake frame to a peer session.
-         * @param websocket_instance Connection instance pointer.
-         */
-        void send_handshake(struct lws *websocket_instance)
-        {
-            this->mesh_engine().session_manager().send_handshake(websocket_instance);
-        }
-
-        /**
-         * @brief Check whether strict passing filtering is active for a subject.
-         * @param subject Subject string to evaluate.
-         * @returns True if strict passing is active, false otherwise.
-         */
-        [[nodiscard]] bool is_strict_passing_active(std::string const &subject = {}) const noexcept
-        {
-            return this->mesh_engine().inbound_pipeline().ingress_dispatcher().is_strict_passing_active(subject);
-        }
-
-        /**
-         * @brief Access the shared memory manager pointer.
-         * @returns Pointer to SharedMemoryManager.
-         */
         [[nodiscard]] SharedMemoryManager *shared_memory_manager() const noexcept
         {
             return CommunicationTestAccess::shared_memory_manager(*this);
         }
 
-        /**
-         * @brief Access the configuration instance.
-         * @returns Const reference to Configuration.
-         */
         [[nodiscard]] Configuration const &configuration() const noexcept
         {
             return CommunicationTestAccess::configuration(*this);
         }
 
-        /**
-         * @brief Access the TLS credentials instance.
-         * @returns Reference to TransportLayerSecurityCertificate.
-         */
-        [[nodiscard]] TransportLayerSecurityCertificate &tls_credentials() noexcept
-        {
-            return CommunicationTestAccess::tls_credentials(*this);
-        }
-
-        /**
-         * @brief Access the network reactor instance.
-         * @returns Reference to NetworkReactor.
-         */
         [[nodiscard]] NetworkReactor &network_reactor() noexcept
         {
             return CommunicationTestAccess::network_reactor(*this);
         }
 
-        /**
-         * @brief Access the network reactor instance (const overload).
-         * @returns Const reference to NetworkReactor.
-         */
-        [[nodiscard]] NetworkReactor const &network_reactor() const noexcept
-        {
-            return CommunicationTestAccess::network_reactor(*this);
-        }
-
-        /**
-         * @brief Access the mesh engine instance.
-         * @returns Reference to MeshEngine.
-         */
         [[nodiscard]] MeshEngine &mesh_engine() noexcept
         {
             return CommunicationTestAccess::mesh_engine(*this);
         }
 
-        /**
-         * @brief Access the mesh engine instance (const overload).
-         * @returns Const reference to MeshEngine.
-         */
-        [[nodiscard]] MeshEngine const &mesh_engine() const noexcept
+        [[nodiscard]] MeshRouter &mesh_router() noexcept
         {
-            return CommunicationTestAccess::mesh_engine(*this);
+            return CommunicationTestAccess::mesh_router(*this);
         }
 
-        /**
-         * @brief Access the peer session manager.
-         * @returns Reference to MeshSessionManager.
-         */
+        [[nodiscard]] ActiveSequenceStore &active_sequences() noexcept
+        {
+            return CommunicationTestAccess::active_sequences(*this);
+        }
+
+        [[nodiscard]] PeerTransmitter &peer_transmitter() noexcept
+        {
+            return CommunicationTestAccess::peer_transmitter(*this);
+        }
+
         [[nodiscard]] MeshSessionManager &peer_session_manager() noexcept
         {
             return CommunicationTestAccess::peer_session_manager(*this);
         }
 
-        /**
-         * @brief Access the peer session manager (const overload).
-         * @returns Const reference to MeshSessionManager.
-         */
-        [[nodiscard]] MeshSessionManager const &peer_session_manager() const noexcept
+        [[nodiscard]] std::vector<std::unique_ptr<PeerSession>> const &peer_sessions() const noexcept
         {
-            return CommunicationTestAccess::peer_session_manager(*this);
+            return CommunicationTestAccess::peer_sessions(*this);
         }
 
-        /**
-         * @brief Access the network reactor instance via websocket alias.
-         * @returns Reference to NetworkReactor.
-         */
-        [[nodiscard]] NetworkReactor &websocket_reactor() noexcept
+        [[nodiscard]] TransportServices &transport_context() noexcept
         {
-            return CommunicationTestAccess::websocket_reactor(*this);
+            return CommunicationTestAccess::transport_context(*this);
         }
 
-        /**
-         * @brief Access the network reactor instance via websocket alias (const overload).
-         * @returns Const reference to NetworkReactor.
-         */
-        [[nodiscard]] NetworkReactor const &websocket_reactor() const noexcept
+        [[nodiscard]] std::chrono::steady_clock::time_point now() const noexcept
         {
-            return CommunicationTestAccess::websocket_reactor(*this);
+            return CommunicationTestAccess::now(*this);
         }
 
-        /**
-         * @brief Access the inbound message pipeline.
-         * @returns Reference to InboundMessagePipeline.
-         */
-        [[nodiscard]] InboundMessagePipeline &ingress_processor() noexcept
-        {
-            return CommunicationTestAccess::ingress_processor(*this);
-        }
-
-        /**
-         * @brief Access the inbound message pipeline (const overload).
-         * @returns Const reference to InboundMessagePipeline.
-         */
-        [[nodiscard]] InboundMessagePipeline const &ingress_processor() const noexcept
-        {
-            return CommunicationTestAccess::ingress_processor(*this);
-        }
-
-        /**
-         * @brief Access the outbound broadcast pipeline.
-         * @returns Reference to OutboundBroadcastPipeline.
-         */
-        [[nodiscard]] OutboundBroadcastPipeline &outbound_pipeline() noexcept
-        {
-            return CommunicationTestAccess::outbound_pipeline(*this);
-        }
-
-        /**
-         * @brief Access the outbound broadcast pipeline (const overload).
-         * @returns Const reference to OutboundBroadcastPipeline.
-         */
-        [[nodiscard]] OutboundBroadcastPipeline const &outbound_pipeline() const noexcept
-        {
-            return CommunicationTestAccess::outbound_pipeline(*this);
-        }
-
-        /**
-         * @brief Access the scheduled event manager.
-         * @returns Reference to ScheduledEventManager.
-         */
         [[nodiscard]] utility::ScheduledEventManager &scheduled_event_manager() noexcept
         {
             return CommunicationTestAccess::scheduled_event_manager(*this);
         }
 
-        /**
-         * @brief Access the scheduled event manager (const overload).
-         * @returns Const reference to ScheduledEventManager.
-         */
-        [[nodiscard]] utility::ScheduledEventManager const &scheduled_event_manager() const noexcept
+        [[nodiscard]] std::size_t connected_peers_count() const noexcept
         {
-            return CommunicationTestAccess::scheduled_event_manager(*this);
+            return CommunicationTestAccess::connected_peers_count(*this);
         }
 
-        /**
-         * @brief Access the shared transport context.
-         * @returns Reference to SharedTransportContext.
-         */
-        [[nodiscard]] SharedTransportContext &transport_context() noexcept
+        [[nodiscard]] uint64_t total_shared_memory_messages_received() const noexcept
         {
-            return CommunicationTestAccess::transport_context(*this);
+            return CommunicationTestAccess::total_shared_memory_messages_received(*this);
         }
 
-        /**
-         * @brief Access the shared transport context (const overload).
-         * @returns Const reference to SharedTransportContext.
-         */
-        [[nodiscard]] SharedTransportContext const &transport_context() const noexcept
-        {
-            return CommunicationTestAccess::transport_context(*this);
-        }
-
-        /**
-         * @brief Access the recursive session mutex.
-         * @returns Reference to recursive mutex.
-         */
-        [[nodiscard]] std::recursive_mutex &session_mutex() const noexcept
-        {
-            return CommunicationTestAccess::session_mutex(*this);
-        }
-
-        /**
-         * @brief Access the outbound lock-free queue.
-         * @returns Reference to outbound queue.
-         */
-        [[nodiscard]] MultiProducerMultiConsumerQueue<std::shared_ptr<MessageDescriptor>> &outbound_queue() noexcept
-        {
-            return CommunicationTestAccess::outbound_queue(*this);
-        }
-
-        /**
-         * @brief Access the message descriptor pool.
-         * @returns Const reference to shared pointer holding MessageDescriptorPool.
-         */
-        [[nodiscard]] std::shared_ptr<MessageDescriptorPool> const &descriptor_pool() const noexcept
-        {
-            return CommunicationTestAccess::descriptor_pool(*this);
-        }
-
-        /**
-         * @brief Count pending reliable relays in the relay router.
-         * @returns Number of pending reliable relays.
-         */
-        [[nodiscard]] std::size_t pending_reliable_relays_count() const noexcept
-        {
-            return CommunicationTestAccess::pending_reliable_relays_count(*this);
-        }
-
-        /**
-         * @brief Trigger immediate draining of pending reliable relays.
-         */
-        void drain_pending_reliable_relays_now() noexcept
-        {
-            CommunicationTestAccess::drain_pending_reliable_relays_now(*this);
-        }
-
-        /**
-         * @brief Lookup the subject string for a tracked outbound sequence number.
-         * @param sequence_number Sequence number to query.
-         * @returns Optional containing subject string if found.
-         */
-        [[nodiscard]] std::optional<std::string> lookup_sequence_subject(uint64_t const sequence_number) const noexcept
-        {
-            return CommunicationTestAccess::lookup_sequence_subject(*this, sequence_number);
-        }
-
-        /**
-         * @brief Simulate connection or stream destruction for testing.
-         * @param websocket_instance Destroyed instance pointer.
-         */
-        void handle_destroy(struct lws *websocket_instance)
+        void handle_destroy(core::TransportHandle const websocket_instance)
         {
             CommunicationTestAccess::handle_destroy(*this, websocket_instance);
         }
