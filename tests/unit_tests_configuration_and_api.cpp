@@ -101,6 +101,36 @@ TEST(ConfigurationAndApiSuite, ConfigurationYamlValidationAndPeerDeduplication)
     EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35413\nreassembly_large_chunk_slot_count: 0\n")), std::invalid_argument);
     EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35414\nreassembly_preallocated_chunk_capacity: 65537\n")), std::invalid_argument);
     EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35415\nstream_decoder_buffer_capacity: 0\n")), std::invalid_argument);
+
+    // Optional TLS file paths and HTTP certificate-hash endpoint properties validate cleanly.
+    EXPECT_TRUE(parsed_tuned.tls_certificate_path().empty());
+    EXPECT_TRUE(parsed_tuned.tls_private_key_path().empty());
+    EXPECT_EQ(parsed_tuned.certificate_hash_http_port(), 0U);
+    EXPECT_EQ(parsed_tuned.certificate_hash_http_address(), "127.0.0.1");
+    EXPECT_EQ(parsed_tuned.certificate_hash_http_cors_origin(), "*");
+
+    YAML::Node custom_tls = YAML::Load("listen_port: 35416\n"
+                                       "tls_certificate_path: \"/tmp/fullchain.pem\"\n"
+                                       "tls_private_key_path: \"/tmp/privkey.pem\"\n"
+                                       "certificate_hash_http_port: 8080\n"
+                                       "certificate_hash_http_address: \"0.0.0.0\"\n"
+                                       "certificate_hash_http_cors_origin: \"https://app.example.com\"\n");
+    Configuration const parsed_custom_tls(custom_tls);
+    EXPECT_EQ(parsed_custom_tls.tls_certificate_path(), "/tmp/fullchain.pem");
+    EXPECT_EQ(parsed_custom_tls.tls_private_key_path(), "/tmp/privkey.pem");
+    EXPECT_EQ(parsed_custom_tls.certificate_hash_http_port(), 8080U);
+    EXPECT_EQ(parsed_custom_tls.certificate_hash_http_address(), "0.0.0.0");
+    EXPECT_EQ(parsed_custom_tls.certificate_hash_http_cors_origin(), "https://app.example.com");
+
+    Configuration const disabled_cors(YAML::Load("listen_port: 35421\ncertificate_hash_http_cors_origin: \"\"\n"));
+    EXPECT_TRUE(disabled_cors.certificate_hash_http_cors_origin().empty());
+
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35417\ntls_certificate_path: \"/tmp/only_cert.pem\"\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35418\ntls_private_key_path: \"/tmp/only_key.pem\"\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35419\ncertificate_hash_http_address: \"\"\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35420\ncertificate_hash_http_address: \"not-an-ip\"\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35422\ncertificate_hash_http_cors_origin: \"https://bad\\r\\norigin\"\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35423\ncertificate_hash_http_cors_origin: \"https://bad\\norigin\"\n")), std::invalid_argument);
 }
 
 /**

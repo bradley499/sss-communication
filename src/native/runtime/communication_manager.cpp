@@ -20,7 +20,7 @@ namespace sss::communication
           m_machine_boot_identifier(get_machine_boot_identifier()),
           m_shared_memory_signal_channel(nullptr),
           m_mesh_core(this->m_configuration, generate_random_universally_unique_identifier()),
-          m_reactor(),
+          m_reactor(this->m_configuration.tls_certificate_path(), this->m_configuration.tls_private_key_path()),
           m_transport_context(this->m_configuration, this->m_mesh_core, &this->m_reactor, this->m_shared_memory_manager, &this->m_simulated_clock_offset_milliseconds, this->m_machine_boot_identifier, &this->m_shared_memory_signal_channel),
           m_mesh_engine(this->m_transport_context, this),
           m_staged_message(std::nullopt),
@@ -66,7 +66,7 @@ namespace sss::communication
                 }
             }
 
-            this->m_reactor.initialize(this->m_configuration.listen_port(), this->m_configuration.buffer_size_bytes(), this->m_configuration.listen_address());
+            this->m_reactor.initialize(this->m_configuration.listen_port(), this->m_configuration.buffer_size_bytes(), this->m_configuration.listen_address(), this->m_configuration.certificate_hash_http_port(), this->m_configuration.certificate_hash_http_address(), this->m_configuration.certificate_hash_http_cors_origin());
 
             if ((this->m_shared_memory_signal_channel != nullptr) && this->m_shared_memory_signal_channel->is_valid())
             {
@@ -113,11 +113,12 @@ namespace sss::communication
 
     void CommunicationManager::initialize_scheduled_events()
     {
-        // 1. Periodic TLS certificate rotation check (every 60 seconds)
+        // 1. Periodic TLS certificate rotation / expiration check (every 60 seconds)
         this->m_scheduled_event_manager.schedule_periodic(std::chrono::seconds(60),
                                                           [this](std::chrono::steady_clock::time_point const current_timestamp)
                                                           {
-                                                              this->m_reactor.rotate_tls_certificate_if_needed(current_timestamp);
+                                                              if (!this->m_reactor.rotate_tls_certificate_if_needed(current_timestamp))
+                                                                  this->m_is_destroying.store(true, std::memory_order_release);
                                                           });
 
         // 2. Periodic handshake retransmissions and peer reconnection evaluation (every 500 milliseconds)
@@ -274,6 +275,14 @@ namespace sss::communication
 
         // Dispatch scheduled recurring tasks
         this->m_scheduled_event_manager.dispatch_due_events(this->now());
+        if (this->m_is_destroying.load(std::memory_order_acquire))
+        {
+            this->m_scheduled_event_manager.clear();
+            this->m_reactor.destroy();
+            this->m_shared_memory_signal_channel.reset();
+            this->m_shared_memory_manager.reset();
+            return false;
+        }
 
         // Reactor event loop pass
         if (this->m_reactor.context() != nullptr)
@@ -554,6 +563,9 @@ namespace sss::communication
 
     void CommunicationManager::connect_to_peer(PeerEndpoint const &peer_endpoint)
     {
+        if (this->m_is_destroying.load(std::memory_order_acquire))
+            return;
+
         std::unique_lock<std::mutex> poll_lock(this->m_poll_mutex);
         if (this->m_is_poll_active && !this->is_poll_leader_thread())
         {

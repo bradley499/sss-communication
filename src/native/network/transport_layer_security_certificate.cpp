@@ -3,13 +3,18 @@
 #include <openssl/bio.h>
 #include <openssl/bn.h>
 #include <openssl/ec.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/nid.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <algorithm>
 #include <cstring>
+#include <ctime>
+#include <fstream>
+#include <iterator>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -17,6 +22,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace sss::communication
@@ -49,14 +55,74 @@ namespace sss::communication
         constexpr std::chrono::hours CERTIFICATE_CHECK_INTERVAL(1);
 
         /**
-         * @brief Default lifetime validity duration for self-signed certificates (7 days = 168 hours).
+         * @brief Default lifetime validity duration for self-signed X.509 certificates (14 days = 336 hours).
          */
-        constexpr std::chrono::hours DEFAULT_CERTIFICATE_VALIDITY(24 * 7);
+        constexpr std::chrono::hours DEFAULT_CERTIFICATE_VALIDITY((24 * 14));
+
+        /**
+         * @brief Default server rotation cadence for self-signed certificates (7 days = 168 hours).
+         */
+        constexpr std::chrono::hours DEFAULT_CERTIFICATE_ROTATION_INTERVAL((24 * 7));
 
         /**
          * @brief Maximum count of retired TLS credential pairs retained to prevent dangling references.
          */
         constexpr std::size_t MAXIMUM_RETIRED_CREDENTIALS = 32;
+
+        /**
+         * @brief Resolve effective server rotation interval bounded cleanly within certificate lifetime.
+         * @param validity_duration Total X.509 certificate lifetime duration.
+         * @param requested_rotation_interval Caller-requested rotation interval, or zero for half of validity_duration.
+         * @returns Clamped positive rotation interval not exceeding validity_duration.
+         */
+        [[nodiscard]] std::chrono::seconds resolve_rotation_interval(std::chrono::seconds const validity_duration, std::chrono::seconds const requested_rotation_interval) noexcept
+        {
+            std::chrono::seconds const bounded_validity = std::max(std::chrono::seconds(2), validity_duration);
+            if (requested_rotation_interval <= std::chrono::seconds(0))
+                return std::max(std::chrono::seconds(1), (bounded_validity / 2));
+
+            return std::clamp(requested_rotation_interval, std::chrono::seconds(1), bounded_validity);
+        }
+
+        /**
+         * @brief Read an entire file into a string strictly checking readability and regular file status.
+         * @param file_path Path to file on disk.
+         * @param label Human-readable credential label for error messages.
+         * @returns Raw file contents string.
+         * @throws std::runtime_error If file does not exist, is unreadable, or is empty.
+         */
+        [[nodiscard]] std::string read_pem_file_contents(std::filesystem::path const &file_path, char const *const label)
+        {
+            std::error_code error_code;
+            if (!std::filesystem::exists(file_path, error_code) || !std::filesystem::is_regular_file(file_path, error_code))
+                throw std::runtime_error(std::string(label) + " file does not exist or is not a regular file: " + file_path.string());
+
+            std::ifstream input_stream(file_path, std::ios::binary);
+            if (!input_stream.is_open())
+                throw std::runtime_error(std::string("Failed to open ") + label + " file: " + file_path.string());
+
+            std::string contents((std::istreambuf_iterator<char>(input_stream)), std::istreambuf_iterator<char>());
+            if (input_stream.bad() || contents.empty())
+                throw std::runtime_error(std::string(label) + " file is unreadable or empty: " + file_path.string());
+
+            return contents;
+        }
+
+        /**
+         * @brief Compute the SHA-256 fingerprint of a DER-encoded X.509 certificate.
+         * @param certificate Parsed X.509 certificate pointer.
+         * @returns 32-byte SHA-256 fingerprint array.
+         * @throws std::runtime_error If certificate is null or OpenSSL digest calculation fails.
+         */
+        [[nodiscard]] CertificateSha256Hash compute_x509_sha256(X509 const *const certificate)
+        {
+            CertificateSha256Hash digest{};
+            unsigned int digest_length = 0U;
+            if ((certificate == nullptr) || (X509_digest(certificate, EVP_sha256(), digest.data(), &digest_length) != 1) || (digest_length != digest.size()))
+                throw std::runtime_error("Failed to compute X.509 SHA-256 certificate digest");
+
+            return digest;
+        }
 
         /**
          * @brief Strip optional RFC 3986 square brackets from address string.
@@ -68,6 +134,60 @@ namespace sss::communication
             if ((address.size() >= 2) && (address.front() == '[') && (address.back() == ']'))
                 return address.substr(1, (address.size() - 2));
             return address;
+        }
+
+        /**
+         * @brief Query POSIX stat identity fields for a certificate or key path, following symbolic links.
+         * @param file_path Filesystem path to inspect.
+         * @returns Populated CertificateFileIdentity with is_valid set when stat succeeds.
+         */
+        [[nodiscard]] CertificateFileIdentity read_certificate_file_identity(std::filesystem::path const &file_path) noexcept
+        {
+            CertificateFileIdentity identity;
+            struct stat file_status{};
+            if (::stat(file_path.c_str(), &file_status) != 0)
+                return identity;
+
+            identity.device_identifier = static_cast<uint64_t>(file_status.st_dev);
+            identity.inode_number = static_cast<uint64_t>(file_status.st_ino);
+            identity.file_size_bytes = static_cast<int64_t>(file_status.st_size);
+            identity.modification_seconds = static_cast<int64_t>(file_status.st_mtim.tv_sec);
+            identity.modification_nanoseconds = static_cast<int64_t>(file_status.st_mtim.tv_nsec);
+            identity.status_change_seconds = static_cast<int64_t>(file_status.st_ctim.tv_sec);
+            identity.status_change_nanoseconds = static_cast<int64_t>(file_status.st_ctim.tv_nsec);
+            identity.is_valid = true;
+            return identity;
+        }
+
+        /**
+         * @brief Compare two CertificateFileIdentity snapshots for full field equality.
+         * @param left First file identity snapshot.
+         * @param right Second file identity snapshot.
+         * @returns True if all identity fields match, false otherwise.
+         */
+        [[nodiscard]] bool file_identities_equal(CertificateFileIdentity const &left, CertificateFileIdentity const &right) noexcept
+        {
+            return ((left.is_valid == right.is_valid) && (left.device_identifier == right.device_identifier) && (left.inode_number == right.inode_number) && (left.file_size_bytes == right.file_size_bytes) && (left.modification_seconds == right.modification_seconds) && (left.modification_nanoseconds == right.modification_nanoseconds) && (left.status_change_seconds == right.status_change_seconds) && (left.status_change_nanoseconds == right.status_change_nanoseconds));
+        }
+
+        /**
+         * @brief Convert an X.509 ASN1_TIME notAfter timestamp into UTC seconds since Unix epoch.
+         * @param not_after Pointer to the X.509 certificate notAfter ASN1_TIME field.
+         * @returns Expiration timestamp in UTC seconds since Unix epoch.
+         * @throws std::runtime_error If not_after is null or cannot be decoded.
+         */
+        [[nodiscard]] int64_t extract_not_after_epoch_seconds(ASN1_TIME const *const not_after)
+        {
+            std::unique_ptr<ASN1_TIME, decltype(&ASN1_TIME_free)> epoch_time(ASN1_TIME_set_posix(nullptr, 0), &ASN1_TIME_free);
+            if (!epoch_time || (not_after == nullptr))
+                throw std::runtime_error("Failed to decode TLS certificate expiration timestamp");
+
+            int difference_days = 0;
+            int difference_seconds = 0;
+            if (ASN1_TIME_diff(&difference_days, &difference_seconds, epoch_time.get(), not_after) != 1)
+                throw std::runtime_error("Failed to decode TLS certificate expiration timestamp");
+
+            return ((static_cast<int64_t>(difference_days) * 86400LL) + static_cast<int64_t>(difference_seconds));
         }
     } // namespace
 
@@ -113,9 +233,12 @@ namespace sss::communication
 
         X509_set_version(x509_certificate, X509_VERSION_THREE); // X509v3 for extensions
         ASN1_INTEGER_set(X509_get_serialNumber(x509_certificate), X509_SERIAL_NUMBER);
-        X509_gmtime_adj(X509_get_notBefore(x509_certificate), -X509_CLOCK_SKEW_TOLERANCE_SECONDS); // Clock skew tolerance
-        long const effective_validity_seconds = std::max<long>(2, (static_cast<long>(validity.count()) * 2));
-        X509_gmtime_adj(X509_get_notAfter(x509_certificate), effective_validity_seconds);
+        std::time_t current_epoch_time = std::time(nullptr);
+        long const total_validity_seconds = std::max<long>(2L, static_cast<long>(validity.count()));
+        long const skew_seconds = std::min<long>(X509_CLOCK_SKEW_TOLERANCE_SECONDS, (total_validity_seconds / 2L));
+        long const forward_seconds = (total_validity_seconds - skew_seconds);
+        X509_time_adj_ex(X509_get_notBefore(x509_certificate), 0, -skew_seconds, &current_epoch_time);
+        X509_time_adj_ex(X509_get_notAfter(x509_certificate), 0, forward_seconds, &current_epoch_time);
 
         X509_set_pubkey(x509_certificate, private_key);
 
@@ -278,15 +401,85 @@ namespace sss::communication
         std::string const certificate_pem_string(certificate_buffer_pointer->data, certificate_buffer_pointer->length);
         BIO_free(certificate_bio);
 
+        CertificateSha256Hash const fingerprint = compute_x509_sha256(x509_certificate);
+
         X509_free(x509_certificate);
         EVP_PKEY_free(private_key);
 
         auto credentials = std::make_shared<TransportLayerSecurityCredentials>();
         credentials->certificate_pem = std::move(certificate_pem_string);
         credentials->private_key_pem = std::move(private_key_pem_string);
+        credentials->sha256_hash = fingerprint;
         credentials->creation_time = creation_time;
         credentials->validity_duration = validity;
+        credentials->not_after_epoch_seconds = (static_cast<int64_t>(current_epoch_time) + static_cast<int64_t>(forward_seconds));
 
+        return credentials;
+    }
+
+    std::shared_ptr<TransportLayerSecurityCredentials const> TransportLayerSecurityCertificate::load_and_validate_from_files(std::filesystem::path const &certificate_path, std::filesystem::path const &private_key_path, std::chrono::steady_clock::time_point const creation_time)
+    {
+        std::string certificate_pem = read_pem_file_contents(certificate_path, "TLS certificate");
+        std::string private_key_pem = read_pem_file_contents(private_key_path, "TLS private key");
+
+        std::unique_ptr<BIO, decltype(&BIO_free)> certificate_bio(BIO_new_mem_buf(certificate_pem.data(), static_cast<int>(certificate_pem.size())), &BIO_free);
+        if (!certificate_bio)
+            throw std::runtime_error("Failed to allocate memory BIO for TLS certificate file validation");
+
+        ERR_clear_error();
+        std::unique_ptr<X509, decltype(&X509_free)> leaf_certificate(PEM_read_bio_X509(certificate_bio.get(), nullptr, nullptr, nullptr), &X509_free);
+        if (!leaf_certificate)
+        {
+            ERR_clear_error();
+            throw std::runtime_error("Failed to parse PEM X.509 certificate from file: " + certificate_path.string());
+        }
+
+        // Drain optional intermediate CA blocks so malformed chain entries fail immediately.
+        do
+        {
+            std::unique_ptr<X509, decltype(&X509_free)> chain_certificate(PEM_read_bio_X509(certificate_bio.get(), nullptr, nullptr, nullptr), &X509_free);
+            if (!chain_certificate)
+            {
+                unsigned long const last_error = ERR_peek_last_error();
+                bool const is_normal_end = ((last_error == 0UL) || ((ERR_GET_LIB(last_error) == ERR_LIB_PEM) && (ERR_GET_REASON(last_error) == PEM_R_NO_START_LINE)));
+                ERR_clear_error();
+                if (!is_normal_end)
+                    throw std::runtime_error("TLS certificate chain contains a malformed intermediate certificate: " + certificate_path.string());
+                break;
+            }
+        } while (true);
+
+        ASN1_TIME const *const not_before = X509_get0_notBefore(leaf_certificate.get());
+        ASN1_TIME const *const not_after = X509_get0_notAfter(leaf_certificate.get());
+        if ((not_before == nullptr) || (not_after == nullptr) || (X509_cmp_current_time(not_before) >= 0) || (X509_cmp_current_time(not_after) <= 0))
+            throw std::runtime_error("TLS certificate is expired or not yet valid: " + certificate_path.string());
+
+        int64_t const not_after_epoch_seconds = extract_not_after_epoch_seconds(not_after);
+
+        std::unique_ptr<BIO, decltype(&BIO_free)> key_bio(BIO_new_mem_buf(private_key_pem.data(), static_cast<int>(private_key_pem.size())), &BIO_free);
+        if (!key_bio)
+            throw std::runtime_error("Failed to allocate memory BIO for TLS private key file validation");
+
+        ERR_clear_error();
+        std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> private_key(PEM_read_bio_PrivateKey(key_bio.get(), nullptr, nullptr, nullptr), &EVP_PKEY_free);
+        if (!private_key)
+        {
+            ERR_clear_error();
+            throw std::runtime_error("Failed to parse PEM private key from file: " + private_key_path.string());
+        }
+
+        if (X509_check_private_key(leaf_certificate.get(), private_key.get()) != 1)
+            throw std::runtime_error("TLS private key does not match certificate: " + certificate_path.string());
+
+        CertificateSha256Hash const fingerprint = compute_x509_sha256(leaf_certificate.get());
+
+        auto credentials = std::make_shared<TransportLayerSecurityCredentials>();
+        credentials->certificate_pem = std::move(certificate_pem);
+        credentials->private_key_pem = std::move(private_key_pem);
+        credentials->sha256_hash = fingerprint;
+        credentials->creation_time = creation_time;
+        credentials->validity_duration = DEFAULT_CERTIFICATE_VALIDITY;
+        credentials->not_after_epoch_seconds = not_after_epoch_seconds;
         return credentials;
     }
 
@@ -297,6 +490,7 @@ namespace sss::communication
             bool need_generate = false;
             std::string hostname_snapshot;
             std::chrono::seconds validity_duration_snapshot{0};
+            std::chrono::seconds rotation_interval_snapshot{0};
             {
                 std::unique_lock<std::mutex> stage_lock(this->m_stage_mutex);
                 if (this->m_stop_worker.load(std::memory_order_acquire))
@@ -304,7 +498,8 @@ namespace sss::communication
 
                 hostname_snapshot = this->m_hostname;
                 validity_duration_snapshot = this->m_validity_duration;
-                auto const refresh_threshold = std::max(std::chrono::milliseconds(500), (std::chrono::duration_cast<std::chrono::milliseconds>(validity_duration_snapshot) / 2));
+                rotation_interval_snapshot = this->m_rotation_interval;
+                auto const refresh_threshold = std::max(std::chrono::milliseconds(500), (std::chrono::duration_cast<std::chrono::milliseconds>(rotation_interval_snapshot) / 2));
                 auto const check_interval = std::min(std::chrono::duration_cast<std::chrono::milliseconds>(CERTIFICATE_CHECK_INTERVAL), refresh_threshold);
 
                 if (!this->m_staged_credentials)
@@ -314,7 +509,7 @@ namespace sss::communication
                     auto const current_time = std::chrono::steady_clock::now();
                     if ((current_time >= this->m_staged_credentials->creation_time) && ((current_time - this->m_staged_credentials->creation_time) >= refresh_threshold))
                     {
-                        // Staged credentials have aged past half of validity lifetime; refresh proactively
+                        // Staged credentials have aged past half of rotation interval; refresh proactively
                         need_generate = true;
                     }
                     else
@@ -331,6 +526,7 @@ namespace sss::communication
                             need_generate = true;
                             hostname_snapshot = this->m_hostname;
                             validity_duration_snapshot = this->m_validity_duration;
+                            rotation_interval_snapshot = this->m_rotation_interval;
                         }
                     }
                 }
@@ -355,10 +551,16 @@ namespace sss::communication
         }
     }
 
-    TransportLayerSecurityCertificate::TransportLayerSecurityCertificate(std::string const &hostname, std::chrono::seconds const validity_duration)
-        : m_hostname((hostname.empty() ? TransportLayerSecurityCertificate::detect_system_hostname() : strip_brackets(hostname))),
-          m_validity_duration(validity_duration),
-          m_active_credentials(TransportLayerSecurityCertificate::generate_in_memory(this->m_hostname, std::chrono::steady_clock::now(), validity_duration)),
+    TransportLayerSecurityCertificate::TransportLayerSecurityCertificate(std::string const &hostname, std::chrono::seconds const validity_duration, std::chrono::seconds const rotation_interval)
+        : m_source_mode(CertificateSourceMode::SELF_SIGNED),
+          m_hostname((hostname.empty() ? TransportLayerSecurityCertificate::detect_system_hostname() : strip_brackets(hostname))),
+          m_validity_duration(std::max(std::chrono::seconds(2), validity_duration)),
+          m_rotation_interval(resolve_rotation_interval(validity_duration, rotation_interval)),
+          m_certificate_path(),
+          m_private_key_path(),
+          m_certificate_file_identity{},
+          m_private_key_file_identity{},
+          m_active_credentials(TransportLayerSecurityCertificate::generate_in_memory(this->m_hostname, std::chrono::steady_clock::now(), this->m_validity_duration)),
           m_staged_credentials(nullptr),
           m_retired_credentials(),
           m_stage_mutex(),
@@ -368,8 +570,27 @@ namespace sss::communication
     {
     }
 
+    TransportLayerSecurityCertificate::TransportLayerSecurityCertificate(std::filesystem::path const &certificate_path, std::filesystem::path const &private_key_path)
+        : m_source_mode(CertificateSourceMode::FILE_BACKED),
+          m_hostname(),
+          m_validity_duration(DEFAULT_CERTIFICATE_VALIDITY),
+          m_rotation_interval(DEFAULT_CERTIFICATE_ROTATION_INTERVAL),
+          m_certificate_path(certificate_path),
+          m_private_key_path(private_key_path),
+          m_certificate_file_identity(read_certificate_file_identity(certificate_path)),
+          m_private_key_file_identity(read_certificate_file_identity(private_key_path)),
+          m_active_credentials(TransportLayerSecurityCertificate::load_and_validate_from_files(certificate_path, private_key_path, std::chrono::steady_clock::now())),
+          m_staged_credentials(nullptr),
+          m_retired_credentials(),
+          m_stage_mutex(),
+          m_worker_condition_variable(),
+          m_stop_worker(true),
+          m_worker_thread()
+    {
+    }
+
     TransportLayerSecurityCertificate::TransportLayerSecurityCertificate()
-        : TransportLayerSecurityCertificate(detect_system_hostname(), DEFAULT_CERTIFICATE_VALIDITY)
+        : TransportLayerSecurityCertificate(detect_system_hostname(), DEFAULT_CERTIFICATE_VALIDITY, DEFAULT_CERTIFICATE_ROTATION_INTERVAL)
     {
     }
 
@@ -385,8 +606,14 @@ namespace sss::communication
     }
 
     TransportLayerSecurityCertificate::TransportLayerSecurityCertificate(TransportLayerSecurityCertificate &&other)
-        : m_hostname(),
+        : m_source_mode(CertificateSourceMode::SELF_SIGNED),
+          m_hostname(),
           m_validity_duration(DEFAULT_CERTIFICATE_VALIDITY),
+          m_rotation_interval(DEFAULT_CERTIFICATE_ROTATION_INTERVAL),
+          m_certificate_path(),
+          m_private_key_path(),
+          m_certificate_file_identity{},
+          m_private_key_file_identity{},
           m_active_credentials(nullptr),
           m_staged_credentials(nullptr),
           m_retired_credentials(),
@@ -405,14 +632,20 @@ namespace sss::communication
 
         {
             std::unique_lock<std::mutex> other_data_lock(other.m_stage_mutex);
+            this->m_source_mode = other.m_source_mode;
             this->m_hostname = std::move(other.m_hostname);
             this->m_validity_duration = other.m_validity_duration;
+            this->m_rotation_interval = other.m_rotation_interval;
+            this->m_certificate_path = std::move(other.m_certificate_path);
+            this->m_private_key_path = std::move(other.m_private_key_path);
+            this->m_certificate_file_identity = other.m_certificate_file_identity;
+            this->m_private_key_file_identity = other.m_private_key_file_identity;
             this->m_active_credentials = std::move(other.m_active_credentials);
             this->m_staged_credentials = std::move(other.m_staged_credentials);
             this->m_retired_credentials = std::move(other.m_retired_credentials);
         }
 
-        if (!this->m_hostname.empty())
+        if ((this->m_source_mode == CertificateSourceMode::SELF_SIGNED) && !this->m_hostname.empty())
             this->m_worker_thread = std::thread(&TransportLayerSecurityCertificate::background_worker_loop, this);
     }
 
@@ -438,8 +671,14 @@ namespace sss::communication
 
             {
                 std::unique_lock<std::mutex> other_data_lock(other.m_stage_mutex);
+                this->m_source_mode = other.m_source_mode;
                 this->m_hostname = std::move(other.m_hostname);
                 this->m_validity_duration = other.m_validity_duration;
+                this->m_rotation_interval = other.m_rotation_interval;
+                this->m_certificate_path = std::move(other.m_certificate_path);
+                this->m_private_key_path = std::move(other.m_private_key_path);
+                this->m_certificate_file_identity = other.m_certificate_file_identity;
+                this->m_private_key_file_identity = other.m_private_key_file_identity;
                 if (this->m_active_credentials)
                     this->m_retired_credentials.push_back(std::move(this->m_active_credentials));
                 for (auto &retired_credential : other.m_retired_credentials)
@@ -451,9 +690,15 @@ namespace sss::communication
                 this->m_staged_credentials = std::move(other.m_staged_credentials);
             }
 
-            this->m_stop_worker.store(false, std::memory_order_release);
-            if (!this->m_hostname.empty())
+            if ((this->m_source_mode == CertificateSourceMode::SELF_SIGNED) && !this->m_hostname.empty())
+            {
+                this->m_stop_worker.store(false, std::memory_order_release);
                 this->m_worker_thread = std::thread(&TransportLayerSecurityCertificate::background_worker_loop, this);
+            }
+            else
+            {
+                this->m_stop_worker.store(true, std::memory_order_release);
+            }
         }
         return *this;
     }
@@ -481,21 +726,70 @@ namespace sss::communication
     bool TransportLayerSecurityCertificate::needs_rotation(std::chrono::steady_clock::time_point const current_time) const noexcept
     {
         std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
+        if (this->m_source_mode == CertificateSourceMode::FILE_BACKED)
+        {
+            CertificateFileIdentity const current_certificate_identity = read_certificate_file_identity(this->m_certificate_path);
+            CertificateFileIdentity const current_private_key_identity = read_certificate_file_identity(this->m_private_key_path);
+            if (!current_certificate_identity.is_valid || !current_private_key_identity.is_valid)
+                return false;
+
+            return (!file_identities_equal(current_certificate_identity, this->m_certificate_file_identity) || !file_identities_equal(current_private_key_identity, this->m_private_key_file_identity));
+        }
+
         if (!this->m_active_credentials)
             return true;
         auto const elapsed_duration = (current_time - this->m_active_credentials->creation_time);
-        return (elapsed_duration >= this->m_validity_duration);
+        return (elapsed_duration >= this->m_rotation_interval);
     }
 
     bool TransportLayerSecurityCertificate::rotate(std::chrono::steady_clock::time_point const current_time)
     {
+        if (this->m_source_mode == CertificateSourceMode::FILE_BACKED)
+        {
+            std::filesystem::path certificate_path_snapshot;
+            std::filesystem::path private_key_path_snapshot;
+            {
+                std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
+                certificate_path_snapshot = this->m_certificate_path;
+                private_key_path_snapshot = this->m_private_key_path;
+            }
+
+            CertificateFileIdentity const pre_load_certificate_identity = read_certificate_file_identity(certificate_path_snapshot);
+            CertificateFileIdentity const pre_load_private_key_identity = read_certificate_file_identity(private_key_path_snapshot);
+            if (!pre_load_certificate_identity.is_valid || !pre_load_private_key_identity.is_valid)
+                return false;
+
+            try
+            {
+                std::shared_ptr<TransportLayerSecurityCredentials const> reloaded_credentials = TransportLayerSecurityCertificate::load_and_validate_from_files(certificate_path_snapshot, private_key_path_snapshot, current_time);
+                std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
+                if (this->m_active_credentials)
+                {
+                    if (this->m_retired_credentials.size() >= MAXIMUM_RETIRED_CREDENTIALS)
+                        this->m_retired_credentials.erase(this->m_retired_credentials.begin());
+                    this->m_retired_credentials.push_back(this->m_active_credentials);
+                }
+                this->m_active_credentials = std::move(reloaded_credentials);
+                this->m_certificate_file_identity = pre_load_certificate_identity;
+                this->m_private_key_file_identity = pre_load_private_key_identity;
+                return true;
+            }
+            catch (std::exception const &)
+            {
+                // Keep active credentials live and preserve previous file identity so subsequent checks retry.
+                return false;
+            }
+        }
+
         std::shared_ptr<TransportLayerSecurityCredentials const> next_credentials;
         std::string hostname_snapshot;
         std::chrono::seconds validity_duration_snapshot(0);
+        std::chrono::seconds rotation_interval_snapshot(0);
         {
             std::unique_lock<std::mutex> stage_lock(this->m_stage_mutex);
             hostname_snapshot = this->m_hostname;
             validity_duration_snapshot = this->m_validity_duration;
+            rotation_interval_snapshot = this->m_rotation_interval;
             if (this->m_staged_credentials)
             {
                 next_credentials = std::move(this->m_staged_credentials);
@@ -505,7 +799,7 @@ namespace sss::communication
 
         if (next_credentials)
         {
-            if ((current_time >= next_credentials->creation_time) && ((current_time - next_credentials->creation_time) >= validity_duration_snapshot))
+            if ((current_time >= next_credentials->creation_time) && ((current_time - next_credentials->creation_time) >= rotation_interval_snapshot))
             {
                 next_credentials = TransportLayerSecurityCertificate::generate_in_memory(hostname_snapshot, current_time, validity_duration_snapshot);
             }
@@ -543,5 +837,54 @@ namespace sss::communication
     std::string const &TransportLayerSecurityCertificate::hostname() const noexcept
     {
         return this->m_hostname;
+    }
+
+    std::chrono::seconds TransportLayerSecurityCertificate::validity_duration() const noexcept
+    {
+        return this->m_validity_duration;
+    }
+
+    std::chrono::seconds TransportLayerSecurityCertificate::rotation_interval() const noexcept
+    {
+        return this->m_rotation_interval;
+    }
+
+    bool TransportLayerSecurityCertificate::is_self_signed() const noexcept
+    {
+        return (this->m_source_mode == CertificateSourceMode::SELF_SIGNED);
+    }
+
+    std::filesystem::path const &TransportLayerSecurityCertificate::certificate_path() const noexcept
+    {
+        return this->m_certificate_path;
+    }
+
+    std::filesystem::path const &TransportLayerSecurityCertificate::private_key_path() const noexcept
+    {
+        return this->m_private_key_path;
+    }
+
+    bool TransportLayerSecurityCertificate::is_expired(std::time_t const current_epoch_time) const noexcept
+    {
+        std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
+        if (!this->m_active_credentials)
+            return true;
+
+        return ((this->m_active_credentials->not_after_epoch_seconds > 0) && (static_cast<int64_t>(current_epoch_time) >= this->m_active_credentials->not_after_epoch_seconds));
+    }
+
+    std::vector<CertificateSha256Hash> TransportLayerSecurityCertificate::active_certificate_hashes() const
+    {
+        std::vector<CertificateSha256Hash> hashes;
+        std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
+        if (this->m_active_credentials)
+            hashes.push_back(this->m_active_credentials->sha256_hash);
+
+        if ((this->m_source_mode == CertificateSourceMode::SELF_SIGNED) && this->m_staged_credentials)
+        {
+            if (hashes.empty() || (hashes.front() != this->m_staged_credentials->sha256_hash))
+                hashes.push_back(this->m_staged_credentials->sha256_hash);
+        }
+        return hashes;
     }
 } // namespace sss::communication

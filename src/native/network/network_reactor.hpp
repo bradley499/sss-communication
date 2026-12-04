@@ -8,10 +8,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <libwebsockets.h>
@@ -29,9 +31,17 @@ namespace sss::communication
     {
     public:
         /**
-         * @brief Default constructor.
+         * @brief Default constructor using 14-day in-memory self-signed TLS credentials.
          */
         explicit NetworkReactor();
+
+        /**
+         * @brief Construct reactor with optional external PEM certificate chain and private key paths.
+         * @param certificate_path Filesystem path to PEM leaf or chain certificate (empty uses self-signed fallback).
+         * @param private_key_path Filesystem path to PEM private key (empty uses self-signed fallback).
+         * @throws std::runtime_error If external certificate paths are provided but invalid.
+         */
+        explicit NetworkReactor(std::filesystem::path const &certificate_path, std::filesystem::path const &private_key_path);
 
         /**
          * @brief Destructor releasing active context resources.
@@ -48,13 +58,17 @@ namespace sss::communication
         void set_event_listener(NetworkEventListener *listener) noexcept;
 
         /**
-         * @brief Initialize the network reactor listening on the specified port.
-         * @param listen_port TCP/QUIC port to bind.
+         * @brief Initialize the network reactor listening on the specified port and optional HTTP certificate-hash endpoint.
+         * @param listen_port UDP/QUIC port to bind.
          * @param buffer_size_bytes Internal protocol buffer size in bytes.
-         * @param listen_address Host network address or interface to bind.
+         * @param listen_address Host network address or interface to bind for QUIC.
+         * @param certificate_hash_http_port Optional TCP HTTP port serving certificate hashes (zero disables endpoint).
+         * @param certificate_hash_http_address Host IPv4 address for the optional HTTP certificate hash endpoint.
+         * @param certificate_hash_http_cors_origin Allowed CORS origin value for HTTP responses (empty disables CORS headers).
+         * @throws std::invalid_argument If certificate_hash_http_cors_origin contains CR or LF characters.
          * @throws std::runtime_error If context initialization or port binding fails.
          */
-        void initialize(uint16_t const listen_port, std::size_t const buffer_size_bytes, std::string const &listen_address = "0.0.0.0");
+        void initialize(uint16_t const listen_port, std::size_t const buffer_size_bytes, std::string const &listen_address = "0.0.0.0", uint16_t const certificate_hash_http_port = 0U, std::string const &certificate_hash_http_address = "127.0.0.1", std::string const &certificate_hash_http_cors_origin = "*");
 
         /**
          * @brief Destroy active network context and release socket descriptors.
@@ -166,10 +180,11 @@ namespace sss::communication
         [[nodiscard]] std::vector<core::TransportHandle> paused_streams() const noexcept;
 
         /**
-         * @brief Check whether certificate validity duration expired and rotate when required.
+         * @brief Check whether certificate rotation or file-backed reload is needed and shut down if a CA-signed certificate expired.
          * @param current_time Time point to evaluate against certificate creation time.
+         * @returns True if TLS credentials remain valid and active, false if expired and reactor was shut down.
          */
-        void rotate_tls_certificate_if_needed(std::chrono::steady_clock::time_point const current_time);
+        [[nodiscard]] bool rotate_tls_certificate_if_needed(std::chrono::steady_clock::time_point const current_time);
 
         /**
          * @brief Rotate the active TLS certificate immediately.
@@ -235,6 +250,28 @@ namespace sss::communication
         static int raw_signal_lws_callback(struct lws *websocket_instance, enum lws_callback_reasons callback_reason, void *user_data, void *inbound_buffer, std::size_t const buffer_length);
 
         /**
+         * @brief Static callback dispatcher for the optional plain-HTTP certificate hash endpoint.
+         * @param websocket_instance HTTP connection instance pointer.
+         * @param callback_reason Reason code for the callback invocation.
+         * @param user_data Per-session CertificateHttpSession state pointer.
+         * @param inbound_buffer Inbound URI or body buffer pointer.
+         * @param buffer_length Byte length of inbound_buffer.
+         * @returns 0 on success, or non-zero to terminate the HTTP transaction/connection.
+         */
+        static int certificate_http_lws_callback(struct lws *websocket_instance, enum lws_callback_reasons callback_reason, void *user_data, void *inbound_buffer, std::size_t const buffer_length);
+
+        /**
+         * @brief Internal member event handler for the plain-HTTP certificate hash endpoint.
+         * @param websocket_instance HTTP connection instance pointer.
+         * @param callback_reason Reason code for the callback invocation.
+         * @param user_data Per-session CertificateHttpSession state pointer.
+         * @param inbound_buffer Inbound URI or body buffer pointer.
+         * @param buffer_length Byte length of inbound_buffer.
+         * @returns 0 on success, or non-zero to terminate the HTTP transaction/connection.
+         */
+        int handle_certificate_http_event(struct lws *websocket_instance, enum lws_callback_reasons callback_reason, void *user_data, void *inbound_buffer, std::size_t const buffer_length);
+
+        /**
          * @brief Register an OS file descriptor with the reactor event loop by duplicating and adopting it.
          * @param file_descriptor Pollable OS file descriptor to monitor for readability.
          * @param on_readable_callback Callback invoked when the descriptor becomes readable.
@@ -293,6 +330,11 @@ namespace sss::communication
         struct lws_vhost *m_mesh_vhost;
 
         /**
+         * @brief Pointer to the optional plain-HTTP vhost serving active certificate SHA-256 hashes, or nullptr when disabled.
+         */
+        struct lws_vhost *m_certificate_http_vhost;
+
+        /**
          * @brief Pointer to the OpenSSL server context for certificate management.
          */
         SSL_CTX *m_server_ssl_context;
@@ -336,5 +378,15 @@ namespace sss::communication
          * @brief Registered readability callbacks for adopted raw file descriptors.
          */
         std::vector<std::unique_ptr<std::function<void()>>> m_raw_descriptor_callbacks;
+
+        /**
+         * @brief Configured Access-Control-Allow-Origin header value for the HTTP certificate hash endpoint.
+         */
+        std::string m_certificate_hash_http_cors_origin;
+
+        /**
+         * @brief Active HTTP client connections tracked to bound concurrency on the certificate hash endpoint.
+         */
+        std::unordered_set<struct lws *> m_active_certificate_http_connections;
     };
 } // namespace sss::communication
