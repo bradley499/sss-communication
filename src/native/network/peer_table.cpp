@@ -19,7 +19,7 @@ namespace sss::communication
     {
         this->m_reactor = reactor;
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_sessions)
-            if (peer_session)
+            if (peer_session != nullptr)
                 peer_session->bind_transport_services(this->m_reactor, &this->m_connected_peers_count);
     }
 
@@ -29,7 +29,7 @@ namespace sss::communication
             return nullptr;
 
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_sessions)
-            if (peer_session && (peer_session->transport_handle() == transport_handle))
+            if ((peer_session != nullptr) && (peer_session->transport_handle() == transport_handle))
                 return peer_session.get();
 
         return nullptr;
@@ -41,7 +41,7 @@ namespace sss::communication
             return nullptr;
 
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_sessions)
-            if (peer_session && (peer_session->endpoint_identifier() == endpoint_identifier))
+            if ((peer_session != nullptr) && (peer_session->endpoint_identifier() == endpoint_identifier))
                 return peer_session.get();
 
         return nullptr;
@@ -53,7 +53,7 @@ namespace sss::communication
             return nullptr;
 
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_sessions)
-            if (peer_session && (peer_session->peer_address() == peer_address))
+            if ((peer_session != nullptr) && (peer_session->peer_address() == peer_address))
                 return peer_session.get();
 
         return nullptr;
@@ -65,7 +65,7 @@ namespace sss::communication
             return nullptr;
 
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_sessions)
-            if (peer_session && (peer_session->remote_identifier() == node_identifier))
+            if ((peer_session != nullptr) && (peer_session->remote_identifier() == node_identifier))
                 return peer_session.get();
 
         return nullptr;
@@ -78,12 +78,12 @@ namespace sss::communication
             return nullptr;
 
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_sessions)
-            if (peer_session && (peer_session->transport_handle() == transport_handle))
+            if ((peer_session != nullptr) && (peer_session->transport_handle() == transport_handle))
                 return peer_session.get();
 
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_sessions)
         {
-            if (peer_session && peer_session->owns_stream(transport_handle))
+            if ((peer_session != nullptr) && peer_session->owns_stream(transport_handle))
             {
                 session_transport_handle = peer_session->transport_handle();
                 return peer_session.get();
@@ -105,12 +105,12 @@ namespace sss::communication
 
     PeerSession *PeerTable::insert(core::TransportHandle const transport_handle, std::unique_ptr<PeerSession> session)
     {
-        if ((transport_handle == core::TransportHandle::INVALID) || !session)
+        if ((transport_handle == core::TransportHandle::INVALID) || (session == nullptr))
             return nullptr;
 
         for (auto session_iterator = this->m_sessions.begin(); session_iterator != this->m_sessions.end(); ++session_iterator)
         {
-            if ((*session_iterator) && ((*session_iterator)->transport_handle() == transport_handle))
+            if ((*session_iterator != nullptr) && ((*session_iterator)->transport_handle() == transport_handle))
             {
                 this->m_sessions.erase(session_iterator);
                 break;
@@ -139,7 +139,7 @@ namespace sss::communication
 
         for (auto session_iterator = this->m_sessions.begin(); session_iterator != this->m_sessions.end(); ++session_iterator)
         {
-            if ((*session_iterator) && ((*session_iterator)->transport_handle() == transport_handle))
+            if ((*session_iterator != nullptr) && ((*session_iterator)->transport_handle() == transport_handle))
             {
                 this->m_sessions.erase(session_iterator);
                 return true;
@@ -174,7 +174,7 @@ namespace sss::communication
     {
         if (peer_address.empty())
             return;
-        this->m_reconnect_cooldowns[peer_address] = timestamp;
+        this->m_reconnect_cooldowns.insert_or_assign(peer_address, timestamp);
     }
 
     bool PeerTable::is_reconnect_cooldown_active(std::string const &peer_address, std::chrono::steady_clock::time_point const current_time, std::chrono::milliseconds const cooldown_duration) const noexcept

@@ -388,5 +388,15 @@ namespace sss::communication
          * @brief Active HTTP client connections tracked to bound concurrency on the certificate hash endpoint.
          */
         std::unordered_set<struct lws *> m_active_certificate_http_connections;
+
+        /**
+         * @brief Remaining post-service poll passes to re-arm QUIC writable state for handles with queued wire data.
+         */
+        std::unordered_map<core::TransportHandle, std::size_t> m_pending_flush_passes;
+
+        /**
+         * @brief Live libwebsockets instances scheduled for disconnection whose pending callbacks must be suppressed.
+         */
+        std::unordered_set<struct lws *> m_disconnecting_instances;
     };
 } // namespace sss::communication

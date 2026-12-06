@@ -92,7 +92,7 @@ namespace sss::communication
             for (std::size_t element_index = 0; element_index < this->m_size; ++element_index)
             {
                 std::size_t const source_index = this->physical_index(element_index);
-                new_storage[element_index].emplace(std::move(*this->m_storage[source_index]));
+                new_storage[element_index].emplace(std::move(this->m_storage[source_index].value()));
                 this->m_storage[source_index].reset();
             }
 
@@ -247,7 +247,7 @@ namespace sss::communication
                 return false;
 
             assert(this->m_storage[this->m_head_index].has_value());
-            output_item = std::move(*this->m_storage[this->m_head_index]);
+            output_item = std::move(this->m_storage[this->m_head_index].value());
             this->m_storage[this->m_head_index].reset();
             this->advance_head();
             --this->m_size;
@@ -265,7 +265,7 @@ namespace sss::communication
                 throw std::underflow_error("pop_front on empty CircularFifoQueue");
 
             assert(this->m_storage[this->m_head_index].has_value());
-            ElementType result = std::move(*this->m_storage[this->m_head_index]);
+            ElementType result = std::move(this->m_storage[this->m_head_index].value());
             this->m_storage[this->m_head_index].reset();
             this->advance_head();
             --this->m_size;
@@ -283,7 +283,7 @@ namespace sss::communication
                 throw std::underflow_error("front on empty CircularFifoQueue");
 
             assert(this->m_storage[this->m_head_index].has_value());
-            return *this->m_storage[this->m_head_index];
+            return this->m_storage[this->m_head_index].value();
         }
 
         /**
@@ -297,7 +297,7 @@ namespace sss::communication
                 throw std::underflow_error("front on empty CircularFifoQueue");
 
             assert(this->m_storage[this->m_head_index].has_value());
-            return *this->m_storage[this->m_head_index];
+            return this->m_storage[this->m_head_index].value();
         }
 
         /**
@@ -353,7 +353,7 @@ namespace sss::communication
             for (std::size_t element_index = 0; element_index < this->m_size; ++element_index)
             {
                 std::size_t const source_index = this->physical_index(element_index);
-                ElementType &item = *this->m_storage[source_index];
+                ElementType &item = this->m_storage[source_index].value();
 
                 if (predicate(item))
                 {
@@ -390,8 +390,8 @@ namespace sss::communication
             for (std::size_t element_index = 0; element_index < this->m_size; ++element_index)
             {
                 std::size_t const slot_index = this->physical_index(element_index);
-                if (predicate(*this->m_storage[slot_index]))
-                    return *this->m_storage[slot_index];
+                if (predicate(this->m_storage[slot_index].value()))
+                    return this->m_storage[slot_index].value();
             }
             return std::nullopt;
         }
@@ -407,7 +407,7 @@ namespace sss::communication
             for (std::size_t element_index = 0; element_index < this->m_size; ++element_index)
             {
                 std::size_t const slot_index = this->physical_index(element_index);
-                if (predicate(*this->m_storage[slot_index]))
+                if (predicate(this->m_storage[slot_index].value()))
                 {
                     std::optional<ElementType> matched_item = std::move(this->m_storage[slot_index]);
                     this->m_storage[slot_index].reset();
@@ -416,7 +416,7 @@ namespace sss::communication
                     {
                         std::size_t const source_index = this->physical_index(shift_index);
                         std::size_t const destination_index = this->physical_index((shift_index - 1));
-                        this->m_storage[destination_index].emplace(std::move(*this->m_storage[source_index]));
+                        this->m_storage[destination_index].emplace(std::move(this->m_storage[source_index].value()));
                         this->m_storage[source_index].reset();
                     }
 
@@ -439,7 +439,7 @@ namespace sss::communication
         template <typename VisitorCallable> void for_each(VisitorCallable &&visitor) const noexcept
         {
             for (std::size_t element_index = 0; element_index < this->m_size; ++element_index)
-                visitor(*this->m_storage[this->physical_index(element_index)]);
+                visitor(this->m_storage[this->physical_index(element_index)].value());
         }
     };
 } // namespace sss::communication

@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 set(PROJECT_NAME sss-communication)
 project(${PROJECT_NAME}
         LANGUAGES C CXX
-        VERSION 0.2.1
+        VERSION 0.2.2
         DESCRIPTION "A peer-to-peer mesh networking library for distributed applications using WebTransport")
 
 include(GNUInstallDirs)
@@ -26,7 +26,6 @@ if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME)
     # BoringSSL Acquisition via FetchContent
     include(FetchContent)
 
-    set(OPENSSL_NO_ASM ON CACHE BOOL "Disable assembly for hermetic build" FORCE)
     set(BUILD_TESTING OFF CACHE BOOL "Disable BoringSSL tests" FORCE)
     set(BUILD_DETERMINISTIC OFF CACHE BOOL "Disable BoringSSL deterministic" FORCE)
     set(INSTALL_LIB OFF CACHE BOOL "Disable BoringSSL install" FORCE)
@@ -34,7 +33,9 @@ if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME)
     FetchContent_Declare(
         boringssl
         GIT_REPOSITORY https://boringssl.googlesource.com/boringssl
-        GIT_TAG 66da97b9420113c1cab4ca567b4f4d6f2aa2178c
+        GIT_TAG 0.20261020.0
+        GIT_SHALLOW TRUE
+        GIT_PROGRESS TRUE
         EXCLUDE_FROM_ALL
     )
     FetchContent_MakeAvailable(boringssl)
@@ -114,6 +115,7 @@ if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME)
         GIT_TAG v5.0.0
         GIT_SHALLOW TRUE
         EXCLUDE_FROM_ALL
+        GIT_PROGRESS TRUE
     )
     FetchContent_MakeAvailable(libwebsockets)
 endif()

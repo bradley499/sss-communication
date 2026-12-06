@@ -658,7 +658,7 @@ namespace sss::communication
                     std::shared_ptr<void> mapping_handle(peer_pointer, unmap_deleter);
 
                     remote_mapping = {mapping_handle, peer_pointer, peer_size, file_status.st_ino};
-                    this->m_remote_mappings[source_identifier] = remote_mapping;
+                    this->m_remote_mappings.insert_or_assign(source_identifier, remote_mapping);
                 }
                 else
                 {

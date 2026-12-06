@@ -253,11 +253,11 @@ namespace sss::communication
 
         this->flush_retired_buffers();
         std::optional<core::OutboundChunkPlan> const outbound_plan = this->m_core.calculate_outbound_plan(subject, payload_size, reliability_mode);
-        if (!outbound_plan.has_value() || (outbound_plan->total_chunks == 0U))
+        if (!outbound_plan.has_value() || (outbound_plan.value().total_chunks == 0U))
             return {};
 
         NodeIdentifier const effective_source = (source_identifier_override.has_value() ? source_identifier_override.value() : this->m_core.local_node_identifier());
-        uint32_t const total_chunks = outbound_plan->total_chunks;
+        uint32_t const total_chunks = outbound_plan.value().total_chunks;
         uint64_t const subject_hash = core::hash_utility::compute_fnv1a_64(subject);
         std::vector<std::shared_ptr<MessageDescriptor>> descriptors;
         descriptors.reserve(total_chunks);
@@ -265,7 +265,7 @@ namespace sss::communication
         std::size_t payload_offset = 0U;
         for (uint32_t chunk_index = 0U; chunk_index < total_chunks; ++chunk_index)
         {
-            uint32_t const chunk_capacity = ((chunk_index == 0U) ? outbound_plan->chunk_zero_capacity : outbound_plan->continuation_capacity);
+            uint32_t const chunk_capacity = ((chunk_index == 0U) ? outbound_plan.value().chunk_zero_capacity : outbound_plan.value().continuation_capacity);
             std::size_t const remaining_bytes = (payload_size - payload_offset);
             std::size_t const slice_length = ((chunk_capacity == 0U) ? 0U : std::min<std::size_t>(remaining_bytes, static_cast<std::size_t>(chunk_capacity)));
             uint8_t const *const slice_pointer = ((slice_length > 0U) ? (payload_data + payload_offset) : nullptr);
@@ -303,7 +303,7 @@ namespace sss::communication
 
             bool const is_terminal = (chunk_index == (total_chunks - 1U));
             std::shared_ptr<MessageDescriptor> descriptor = this->wrap_leased_wire_frame(std::move(leased_buffer), LIBWEBSOCKETS_PRE_PADDING, wire_length, varint_length, sequence_number, chunk_index, total_chunks, reliability_mode, local_creation_time, is_terminal, std::string(chunk_subject_view), effective_source);
-            if (!descriptor)
+            if (descriptor == nullptr)
             {
                 descriptors.clear();
                 this->flush_retired_buffers();

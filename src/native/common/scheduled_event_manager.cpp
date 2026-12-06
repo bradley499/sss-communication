@@ -25,7 +25,7 @@ namespace sss::utility
         if (interval <= std::chrono::milliseconds(0))
             throw std::invalid_argument("ScheduledEventManager: interval must be greater than zero.");
 
-        if (!callback)
+        if (callback == nullptr)
             throw std::invalid_argument("ScheduledEventManager: callback must not be empty.");
 
         ScheduledEvent new_event;
@@ -45,7 +45,7 @@ namespace sss::utility
         {
             if (event.deadline <= current_time)
             {
-                if (event.callback)
+                if (event.callback != nullptr)
                     callbacks_to_invoke.push_back({event.callback, current_time, event.is_cancelled});
                 if (event.interval > std::chrono::milliseconds(0))
                 {
@@ -62,7 +62,7 @@ namespace sss::utility
         std::exception_ptr first_exception = nullptr;
         for (auto const &callback_entry : callbacks_to_invoke)
         {
-            if (!callback_entry.is_cancelled || !callback_entry.is_cancelled->load())
+            if ((callback_entry.is_cancelled == nullptr) || !callback_entry.is_cancelled->load())
             {
                 try
                 {
@@ -71,13 +71,13 @@ namespace sss::utility
                 }
                 catch (...)
                 {
-                    if (!first_exception)
+                    if (first_exception == nullptr)
                         first_exception = std::current_exception();
                 }
             }
         }
 
-        if (first_exception)
+        if (first_exception != nullptr)
             std::rethrow_exception(first_exception);
 
         return invoked_callback_count;
@@ -103,7 +103,7 @@ namespace sss::utility
     void ScheduledEventManager::clear() noexcept
     {
         for (auto &event : this->m_events)
-            if (event.is_cancelled)
+            if (event.is_cancelled != nullptr)
                 event.is_cancelled->store(true);
         this->m_events.clear();
     }

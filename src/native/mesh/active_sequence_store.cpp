@@ -42,7 +42,8 @@ namespace sss::communication
             }
         }
 
-        this->m_entries[entry.sequence_number] = std::move(entry);
+        uint64_t const sequence_number = entry.sequence_number;
+        this->m_entries.insert_or_assign(sequence_number, std::move(entry));
     }
 
     void ActiveSequenceStore::register_sequence(uint64_t const sequence_number, std::vector<std::shared_ptr<MessageDescriptor>> const &chunks)
@@ -55,7 +56,7 @@ namespace sss::communication
         entry.chunks = chunks;
         for (std::shared_ptr<MessageDescriptor> const &chunk : chunks)
         {
-            if (chunk)
+            if (chunk != nullptr)
             {
                 entry.source_identifier = chunk->source_node_identifier();
                 entry.reliability_mode = chunk->reliability_mode();
@@ -85,7 +86,7 @@ namespace sss::communication
         bool found_any_chunk = false;
         for (std::shared_ptr<MessageDescriptor> const &chunk : entry.chunks)
         {
-            if (chunk)
+            if (chunk != nullptr)
             {
                 expected_total_chunks = chunk->total_chunks();
                 found_any_chunk = true;
@@ -100,7 +101,7 @@ namespace sss::communication
         std::size_t present_count = 0;
         for (std::shared_ptr<MessageDescriptor> const &chunk : entry.chunks)
         {
-            if (chunk && (chunk->chunk_index() < expected_total_chunks) && !chunk_present[chunk->chunk_index()])
+            if ((chunk != nullptr) && (chunk->chunk_index() < expected_total_chunks) && !chunk_present[chunk->chunk_index()])
             {
                 chunk_present[chunk->chunk_index()] = true;
                 ++present_count;
@@ -130,7 +131,7 @@ namespace sss::communication
             {
                 for (std::shared_ptr<MessageDescriptor> const &chunk : entry.chunks)
                 {
-                    if (chunk && (chunk.use_count() > 1))
+                    if ((chunk != nullptr) && (chunk.use_count() > 1))
                     {
                         is_referenced_externally = true;
                         break;

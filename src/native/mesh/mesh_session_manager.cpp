@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <string_view>
 #include <utility>
 
 namespace sss::communication
@@ -53,6 +54,16 @@ namespace sss::communication
         }
 
         /**
+         * @brief Check whether a peer IP address string is empty or an unspecified wildcard address.
+         * @param ip_address Peer IP address text to inspect.
+         * @returns True if ip_address is empty, 0.0.0.0, or ::.
+         */
+        [[nodiscard]] bool is_unspecified_ip_address(std::string_view const ip_address) noexcept
+        {
+            return (ip_address.empty() || (ip_address == "0.0.0.0") || (ip_address == "::"));
+        }
+
+        /**
          * @brief Check whether any active session matches the target port on a loopback interface.
          * @param session_store Session store to inspect.
          * @param port_suffix Port string formatted with leading colon.
@@ -76,7 +87,7 @@ namespace sss::communication
         }
     } // namespace
 
-    MeshSessionManager::MeshSessionManager(TransportServices &context, PeerTable &session_store, ActiveSequenceStore &active_sequences, PeerTransmitter &transmitter, MeshRouter &router, MeshConnectionHost *const connection_host, PeerSequenceDropObserver *const drop_observer)
+    MeshSessionManager::MeshSessionManager(TransportServices &context, PeerTable &session_store, ActiveSequenceStore &active_sequences, PeerTransmitter &transmitter, MeshRouter &router, MeshConnectionHost &connection_host, PeerSequenceDropObserver *const drop_observer)
         : m_context(context),
           m_session_store(session_store),
           m_active_sequences(active_sequences),
@@ -137,7 +148,7 @@ namespace sss::communication
             return;
 
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_session_store.sessions())
-            if (peer_session)
+            if (peer_session != nullptr)
                 peer_session->nullify_stream_references(websocket_instance);
 
         NodeIdentifier disconnected_peer_identifier{};
@@ -205,7 +216,7 @@ namespace sss::communication
             std::string const dynamic_resolved_ip_address = utility::resolve_hostname_to_ipv4(peer_endpoint.hostname());
             if (!dynamic_resolved_ip_address.empty())
             {
-                this->m_resolved_peer_addresses[peer_endpoint.hostname()] = dynamic_resolved_ip_address;
+                this->m_resolved_peer_addresses.insert_or_assign(peer_endpoint.hostname(), dynamic_resolved_ip_address);
                 return dynamic_resolved_ip_address;
             }
         }
@@ -351,7 +362,7 @@ namespace sss::communication
     {
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_session_store.sessions())
         {
-            if (peer_session && !peer_session->is_handshake_completed() && peer_session->is_outbound())
+            if ((peer_session != nullptr) && !peer_session->is_handshake_completed() && peer_session->is_outbound())
             {
                 if ((current_time - peer_session->last_handshake_sent_time()) >= MINIMUM_HANDSHAKE_RETRANSMIT_INTERVAL)
                     this->send_handshake_internal(peer_session->transport_handle());
@@ -403,7 +414,7 @@ namespace sss::communication
         core::TransportHandle duplicate_websocket_instance = core::TransportHandle::INVALID;
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_session_store.sessions())
         {
-            if (!peer_session || (peer_session->transport_handle() == websocket_instance))
+            if ((peer_session == nullptr) || (peer_session->transport_handle() == websocket_instance))
                 continue;
 
             if (peer_session->remote_identifier() == source_identifier)
@@ -421,6 +432,8 @@ namespace sss::communication
                 {
                     std::string const host_part = existing_address.substr(0, (existing_address.size() - port_suffix.size()));
                     bool matches_host = ((!host_part.empty() && (host_part == ip_address_string)) || (!host_part.empty() && !ip_address_string.empty() && is_loopback_address(host_part) && is_loopback_address(ip_address_string)));
+                    if (!matches_host && !peer_session->is_handshake_completed() && peer_session->is_outbound() && is_unspecified_ip_address(ip_address_string) && !host_part.empty() && is_loopback_address(host_part))
+                        matches_host = true;
                     if (!matches_host)
                     {
                         for (PeerEndpoint const &configured_peer : this->m_context.configuration().known_peers())
@@ -649,13 +662,12 @@ namespace sss::communication
             if ((secondary_websocket_instance != core::TransportHandle::INVALID) && (secondary_websocket_instance != primary_websocket_instance))
             {
                 this->m_context.reactor().disconnect(secondary_websocket_instance);
-                if (this->m_connection_host != nullptr)
-                    this->m_connection_host->on_transport_connection_closed(secondary_websocket_instance);
+                this->m_connection_host.on_transport_connection_closed(secondary_websocket_instance);
             }
         }
 
-        if ((primary_websocket_instance != core::TransportHandle::INVALID) && (this->m_connection_host != nullptr))
-            this->m_connection_host->on_transport_connection_closed(primary_websocket_instance);
+        if (primary_websocket_instance != core::TransportHandle::INVALID)
+            this->m_connection_host.on_transport_connection_closed(primary_websocket_instance);
     }
 
     PeerTable &MeshSessionManager::session_store() noexcept

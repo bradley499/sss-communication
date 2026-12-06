@@ -227,7 +227,7 @@ namespace sss::communication
         this->m_outbound_queue.remove_if(
             [this, &source_identifier, sequence_number](std::shared_ptr<MessageDescriptor> const &queued_chunk)
             {
-                if (!queued_chunk)
+                if (queued_chunk == nullptr)
                     return false;
 
                 bool const matches = ((source_identifier == queued_chunk->source_node_identifier()) && (queued_chunk->sequence_number() == sequence_number));
@@ -243,7 +243,7 @@ namespace sss::communication
         this->m_outbound_queue.remove_if(
             [this, current_time, stagnation_timeout_milliseconds, &stagnant_sequences](std::shared_ptr<MessageDescriptor> const &queued_chunk)
             {
-                if (queued_chunk && (queued_chunk->reliability_mode() == ReliabilityMode::UNRELIABLE))
+                if ((queued_chunk != nullptr) && (queued_chunk->reliability_mode() == ReliabilityMode::UNRELIABLE))
                 {
                     auto const elapsed_milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>((current_time - queued_chunk->creation_time())).count();
                     if (elapsed_milliseconds >= stagnation_timeout_milliseconds)
@@ -273,7 +273,7 @@ namespace sss::communication
             this->m_outbound_queue.remove_if(
                 [this, &stagnant_sequences](std::shared_ptr<MessageDescriptor> const &queued_chunk)
                 {
-                    if (!queued_chunk || (queued_chunk->sequence_number() == 0))
+                    if ((queued_chunk == nullptr) || (queued_chunk->sequence_number() == 0))
                         return false;
 
                     for (DroppedReliableSequence const &stagnant_sequence : stagnant_sequences)
@@ -291,7 +291,7 @@ namespace sss::communication
 
     bool PeerSession::enqueue_chunk(std::shared_ptr<MessageDescriptor> const &chunk, bool const drop_stagnant_enabled, uint32_t const stagnation_timeout_milliseconds, std::chrono::steady_clock::time_point const current_time)
     {
-        if (!chunk)
+        if (chunk == nullptr)
             return false;
 
         if ((chunk->sequence_number() != 0) && this->is_sequence_dropped(chunk->source_node_identifier(), chunk->sequence_number()))
@@ -330,7 +330,7 @@ namespace sss::communication
             return true;
 
         std::shared_ptr<MessageDescriptor> const &lead_chunk = chunks.front();
-        if (!lead_chunk)
+        if (lead_chunk == nullptr)
             return false;
 
         uint64_t const sequence_number = lead_chunk->sequence_number();
@@ -366,7 +366,7 @@ namespace sss::communication
 
         for (std::shared_ptr<MessageDescriptor> const &chunk : chunks)
         {
-            if (!chunk)
+            if (chunk == nullptr)
                 continue;
             this->m_outbound_queue.push_back(chunk);
         }
@@ -397,7 +397,7 @@ namespace sss::communication
             .find_first_if(
                 [sequence_number, &source_identifier](std::shared_ptr<MessageDescriptor> const &queued_chunk)
                 {
-                    if (!queued_chunk)
+                    if (queued_chunk == nullptr)
                         return false;
                     return ((source_identifier == queued_chunk->source_node_identifier()) && (queued_chunk->sequence_number() == sequence_number));
                 })
@@ -412,7 +412,7 @@ namespace sss::communication
         std::optional<std::shared_ptr<MessageDescriptor>> optional_chunk = this->m_outbound_queue.pop_first_if(
             [sequence_number, &source_identifier](std::shared_ptr<MessageDescriptor> const &queued_chunk)
             {
-                if (!queued_chunk)
+                if (queued_chunk == nullptr)
                     return false;
                 return ((source_identifier == queued_chunk->source_node_identifier()) && (queued_chunk->sequence_number() == sequence_number));
             });
@@ -431,12 +431,12 @@ namespace sss::communication
             this->m_pending_shared_memory_signals.emplace(bounded_capacity);
         }
 
-        return this->m_pending_shared_memory_signals->try_emplace_back(packet);
+        return this->m_pending_shared_memory_signals.value().try_emplace_back(packet);
     }
 
     bool PeerSession::has_pending_shared_memory_signals() const noexcept
     {
-        return (this->m_pending_shared_memory_signals.has_value() && !this->m_pending_shared_memory_signals->empty());
+        return (this->m_pending_shared_memory_signals.has_value() && !this->m_pending_shared_memory_signals.value().empty());
     }
 
     std::size_t PeerSession::pending_count() const noexcept
@@ -451,7 +451,7 @@ namespace sss::communication
 
     bool PeerSession::contains_chunk(std::shared_ptr<MessageDescriptor> const &chunk) const noexcept
     {
-        if (!chunk)
+        if (chunk == nullptr)
             return false;
 
         return this->m_outbound_queue

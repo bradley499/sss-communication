@@ -38,6 +38,16 @@ namespace
     constexpr uint32_t QUIC_MAXIMUM_TRANSMISSION_UNIT = 65535;
 
     /**
+     * @brief Maximum post-service writable re-arm passes retained per transport handle to drain queued QUIC frames.
+     */
+    constexpr std::size_t MAXIMUM_PENDING_FLUSH_PASSES = 4096U;
+
+    /**
+     * @brief Estimated QUIC packet payload size in bytes used to bound post-write writable re-arm passes.
+     */
+    constexpr std::size_t ESTIMATED_QUIC_PACKET_PAYLOAD_BYTES = 1024U;
+
+    /**
      * @brief Congestion control callback executed when a packet is transmitted on a connection.
      * @param network_websocket_instance Connection instance pointer.
      * @param bytes Number of bytes sent over the wire.
@@ -254,7 +264,9 @@ namespace sss::communication
           m_service_timeout_timer{},
           m_raw_descriptor_callbacks(),
           m_certificate_hash_http_cors_origin("*"),
-          m_active_certificate_http_connections()
+          m_active_certificate_http_connections(),
+          m_pending_flush_passes(),
+          m_disconnecting_instances()
     {
         lws_set_log_level(0, nullptr);
     }
@@ -273,7 +285,9 @@ namespace sss::communication
           m_service_timeout_timer{},
           m_raw_descriptor_callbacks(),
           m_certificate_hash_http_cors_origin("*"),
-          m_active_certificate_http_connections()
+          m_active_certificate_http_connections(),
+          m_pending_flush_passes(),
+          m_disconnecting_instances()
     {
         lws_set_log_level(0, nullptr);
     }
@@ -298,8 +312,8 @@ namespace sss::communication
             return existing_iterator->second;
 
         core::TransportHandle const allocated_handle = static_cast<core::TransportHandle>(this->m_next_transport_handle++);
-        this->m_lws_to_handle[websocket_instance] = allocated_handle;
-        this->m_handle_to_lws[allocated_handle] = websocket_instance;
+        this->m_lws_to_handle.insert_or_assign(websocket_instance, allocated_handle);
+        this->m_handle_to_lws.insert_or_assign(allocated_handle, websocket_instance);
         return allocated_handle;
     }
 
@@ -333,6 +347,8 @@ namespace sss::communication
         core::TransportHandle const released_handle = iterator->second;
         this->m_lws_to_handle.erase(iterator);
         this->m_handle_to_lws.erase(released_handle);
+        this->m_pending_flush_passes.erase(released_handle);
+        this->m_disconnecting_instances.erase(websocket_instance);
 
         auto paused_iterator = std::find(this->m_flow_control_paused_streams.begin(), this->m_flow_control_paused_streams.end(), released_handle);
         if (paused_iterator != this->m_flow_control_paused_streams.end())
@@ -472,6 +488,8 @@ namespace sss::communication
         }
         this->m_raw_descriptor_callbacks.clear();
         this->m_active_certificate_http_connections.clear();
+        this->m_pending_flush_passes.clear();
+        this->m_disconnecting_instances.clear();
         this->m_server_ssl_context = nullptr;
         this->m_flow_control_paused_streams.clear();
         this->m_handle_to_lws.clear();
@@ -483,13 +501,37 @@ namespace sss::communication
         if (this->m_websocket_context == nullptr)
             return 0;
 
+        int service_result = 0;
         if (timeout_milliseconds <= 0)
-            return lws_service(this->m_websocket_context, -1);
+        {
+            service_result = lws_service(this->m_websocket_context, -1);
+        }
+        else
+        {
+            lws_sul_schedule(this->m_websocket_context, 0, &this->m_service_timeout_timer, service_timeout_timer_callback, (static_cast<lws_usec_t>(timeout_milliseconds) * LWS_US_PER_MS));
 
-        lws_sul_schedule(this->m_websocket_context, 0, &this->m_service_timeout_timer, service_timeout_timer_callback, (static_cast<lws_usec_t>(timeout_milliseconds) * LWS_US_PER_MS));
+            service_result = lws_service(this->m_websocket_context, 0);
+            lws_sul_cancel(&this->m_service_timeout_timer);
+        }
 
-        int const service_result = lws_service(this->m_websocket_context, 0);
-        lws_sul_cancel(&this->m_service_timeout_timer);
+        // Re-arm writable notifications after lws_service because sibling QUIC child connections can clear shared listener POLLOUT.
+        for (auto flush_iterator = this->m_pending_flush_passes.begin(); flush_iterator != this->m_pending_flush_passes.end();)
+        {
+            struct lws *const websocket_instance = this->lookup_lws(flush_iterator->first);
+            if ((websocket_instance == nullptr) || (flush_iterator->second == 0U))
+            {
+                flush_iterator = this->m_pending_flush_passes.erase(flush_iterator);
+                continue;
+            }
+
+            lws_callback_on_writable(websocket_instance);
+            --flush_iterator->second;
+            if (flush_iterator->second == 0U)
+                flush_iterator = this->m_pending_flush_passes.erase(flush_iterator);
+            else
+                ++flush_iterator;
+        }
+
         return service_result;
     }
 
@@ -526,7 +568,11 @@ namespace sss::communication
 
         struct lws *const websocket_instance = this->lookup_lws(transport_handle);
         if (websocket_instance != nullptr)
+        {
+            this->m_disconnecting_instances.insert(websocket_instance);
+            this->m_pending_flush_passes.erase(transport_handle);
             lws_set_timeout(websocket_instance, PENDING_TIMEOUT_CLOSE_ACK, LWS_TO_KILL_ASYNC);
+        }
     }
 
     void NetworkReactor::request_write(core::TransportHandle const transport_handle) noexcept
@@ -549,8 +595,17 @@ namespace sss::communication
             return -1;
 
         int const write_flags = (is_terminal ? LWS_WRITE_HTTP_FINAL : LWS_WRITE_HTTP);
+        int const written_bytes = lws_write(websocket_instance, const_cast<unsigned char *>(data_buffer), length, static_cast<enum lws_write_protocol>(write_flags));
+        if (written_bytes > 0)
+        {
+            std::size_t const additional_passes = (((static_cast<std::size_t>(written_bytes) + (ESTIMATED_QUIC_PACKET_PAYLOAD_BYTES - 1U)) / ESTIMATED_QUIC_PACKET_PAYLOAD_BYTES) + 1U);
+            auto const existing_iterator = this->m_pending_flush_passes.find(transport_handle);
+            std::size_t const current_passes = ((existing_iterator != this->m_pending_flush_passes.end()) ? existing_iterator->second : 0U);
+            std::size_t const updated_passes = std::min(MAXIMUM_PENDING_FLUSH_PASSES, (current_passes + additional_passes));
+            this->m_pending_flush_passes.insert_or_assign(transport_handle, updated_passes);
+        }
 
-        return lws_write(websocket_instance, const_cast<unsigned char *>(data_buffer), length, static_cast<enum lws_write_protocol>(write_flags));
+        return written_bytes;
     }
 
     core::TransportHandle NetworkReactor::create_unidirectional_stream(core::TransportHandle const session_handle)
@@ -671,7 +726,7 @@ namespace sss::communication
             return;
 
         auto const credentials = this->m_tls_credentials.active_credentials();
-        if (!credentials || credentials->certificate_pem.empty() || credentials->private_key_pem.empty())
+        if ((credentials == nullptr) || credentials->certificate_pem.empty() || credentials->private_key_pem.empty())
             return;
 
         std::string const &certificate_pem = credentials->certificate_pem;
@@ -679,67 +734,53 @@ namespace sss::communication
         if ((certificate_pem.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) || (private_key_pem.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())))
             return;
 
-        X509 *certificate = nullptr;
-        std::vector<X509 *> intermediate_certificates;
-        BIO *bio_certificate = BIO_new_mem_buf(certificate_pem.data(), static_cast<int>(certificate_pem.size()));
+        std::unique_ptr<X509, decltype(&X509_free)> certificate(nullptr, &X509_free);
+        std::vector<std::unique_ptr<X509, decltype(&X509_free)>> intermediate_certificates;
+        std::unique_ptr<BIO, decltype(&BIO_free)> bio_certificate(BIO_new_mem_buf(certificate_pem.data(), static_cast<int>(certificate_pem.size())), &BIO_free);
         if (bio_certificate != nullptr)
         {
             ERR_clear_error();
-            certificate = PEM_read_bio_X509(bio_certificate, nullptr, nullptr, nullptr);
+            certificate.reset(PEM_read_bio_X509(bio_certificate.get(), nullptr, nullptr, nullptr));
             if (certificate != nullptr)
             {
                 do
                 {
-                    X509 *const chain_certificate = PEM_read_bio_X509(bio_certificate, nullptr, nullptr, nullptr);
+                    std::unique_ptr<X509, decltype(&X509_free)> chain_certificate(PEM_read_bio_X509(bio_certificate.get(), nullptr, nullptr, nullptr), &X509_free);
                     if (chain_certificate == nullptr)
                         break;
-                    intermediate_certificates.push_back(chain_certificate);
+                    intermediate_certificates.push_back(std::move(chain_certificate));
                 } while (true);
                 ERR_clear_error();
             }
-            BIO_free(bio_certificate);
         }
 
-        EVP_PKEY *private_key = nullptr;
-        BIO *bio_private_key = BIO_new_mem_buf(private_key_pem.data(), static_cast<int>(private_key_pem.size()));
+        std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> private_key(nullptr, &EVP_PKEY_free);
+        std::unique_ptr<BIO, decltype(&BIO_free)> bio_private_key(BIO_new_mem_buf(private_key_pem.data(), static_cast<int>(private_key_pem.size())), &BIO_free);
         if (bio_private_key != nullptr)
-        {
-            private_key = PEM_read_bio_PrivateKey(bio_private_key, nullptr, nullptr, nullptr);
-            BIO_free(bio_private_key);
-        }
+            private_key.reset(PEM_read_bio_PrivateKey(bio_private_key.get(), nullptr, nullptr, nullptr));
 
-        bool chain_ownership_transferred = false;
-        if ((certificate != nullptr) && (private_key != nullptr) && (X509_check_private_key(certificate, private_key) == 1))
+        if ((certificate != nullptr) && (private_key != nullptr) && (X509_check_private_key(certificate.get(), private_key.get()) == 1))
         {
-            X509 *previous_certificate = SSL_CTX_get0_certificate(this->m_server_ssl_context);
-            if (previous_certificate != nullptr)
-                X509_up_ref(previous_certificate);
-            if (SSL_CTX_use_certificate(this->m_server_ssl_context, certificate) == 1)
+            std::unique_ptr<X509, decltype(&X509_free)> previous_certificate(nullptr, &X509_free);
+            X509 *const raw_previous_certificate = SSL_CTX_get0_certificate(this->m_server_ssl_context);
+            if ((raw_previous_certificate != nullptr) && (X509_up_ref(raw_previous_certificate) == 1))
+                previous_certificate.reset(raw_previous_certificate);
+
+            if (SSL_CTX_use_certificate(this->m_server_ssl_context, certificate.get()) == 1)
             {
-                if (SSL_CTX_use_PrivateKey(this->m_server_ssl_context, private_key) == 1)
+                if (SSL_CTX_use_PrivateKey(this->m_server_ssl_context, private_key.get()) == 1)
                 {
                     SSL_CTX_clear_extra_chain_certs(this->m_server_ssl_context);
-                    for (X509 *const intermediate_certificate : intermediate_certificates)
-                        if (SSL_CTX_add_extra_chain_cert(this->m_server_ssl_context, intermediate_certificate) != 1)
-                            X509_free(intermediate_certificate);
-                    chain_ownership_transferred = true;
+                    for (std::unique_ptr<X509, decltype(&X509_free)> &intermediate_certificate : intermediate_certificates)
+                        if (SSL_CTX_add_extra_chain_cert(this->m_server_ssl_context, intermediate_certificate.get()) == 1)
+                            (void)intermediate_certificate.release();
                 }
                 else if (previous_certificate != nullptr)
                 {
-                    SSL_CTX_use_certificate(this->m_server_ssl_context, previous_certificate);
+                    SSL_CTX_use_certificate(this->m_server_ssl_context, previous_certificate.get());
                 }
             }
-            if (previous_certificate != nullptr)
-                X509_free(previous_certificate);
         }
-
-        if (!chain_ownership_transferred)
-            for (X509 *const intermediate_certificate : intermediate_certificates)
-                X509_free(intermediate_certificate);
-        if (certificate != nullptr)
-            X509_free(certificate);
-        if (private_key != nullptr)
-            EVP_PKEY_free(private_key);
     }
 
     void NetworkReactor::verify_tls_backend()
@@ -768,7 +809,7 @@ namespace sss::communication
         if (reason == LWS_CALLBACK_RAW_RX_FILE)
         {
             auto *const callback_pointer = static_cast<std::function<void()> *>(lws_get_opaque_user_data(websocket_instance));
-            if ((callback_pointer != nullptr) && (*callback_pointer))
+            if ((callback_pointer != nullptr) && ((*callback_pointer) != nullptr))
                 (*callback_pointer)();
         }
         return 0;
@@ -776,7 +817,7 @@ namespace sss::communication
 
     bool NetworkReactor::register_raw_file_descriptor(int const file_descriptor, std::function<void()> on_readable_callback)
     {
-        if ((this->m_mesh_vhost == nullptr) || (file_descriptor < 0) || !on_readable_callback)
+        if ((this->m_mesh_vhost == nullptr) || (file_descriptor < 0) || (on_readable_callback == nullptr))
             return false;
 
         int const duplicated_descriptor = ::fcntl(file_descriptor, F_DUPFD_CLOEXEC, 0);
@@ -820,6 +861,9 @@ namespace sss::communication
     int NetworkReactor::handle_lws_event(struct lws *websocket_instance, enum lws_callback_reasons const reason, void *user_data, void *inbound_data, std::size_t const length)
     {
         bool const is_termination_reason = ((reason == LWS_CALLBACK_CLOSED) || (reason == LWS_CALLBACK_CLOSED_HTTP) || (reason == LWS_CALLBACK_CLOSED_CLIENT_HTTP) || (reason == LWS_CALLBACK_CLIENT_CLOSED) || (reason == LWS_CALLBACK_CLIENT_CONNECTION_ERROR) || (reason == LWS_CALLBACK_WSI_DESTROY));
+
+        if ((websocket_instance != nullptr) && !is_termination_reason && (reason != LWS_CALLBACK_OPENSSL_LOAD_EXTRA_SERVER_VERIFY_CERTS) && (this->m_disconnecting_instances.find(websocket_instance) != this->m_disconnecting_instances.end()))
+            return -1;
 
         core::TransportHandle transport_handle = core::TransportHandle::INVALID;
         if ((websocket_instance != nullptr) && !is_termination_reason && (reason != LWS_CALLBACK_OPENSSL_LOAD_EXTRA_SERVER_VERIFY_CERTS))

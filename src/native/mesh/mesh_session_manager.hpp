@@ -38,7 +38,7 @@ namespace sss::communication
          * @param connection_host Host notified when transport sockets must be torn down.
          * @param drop_observer Observer notified when a session drops or evicts a sequence.
          */
-        explicit MeshSessionManager(TransportServices &context, PeerTable &session_store, ActiveSequenceStore &active_sequences, PeerTransmitter &transmitter, MeshRouter &router, MeshConnectionHost *const connection_host, PeerSequenceDropObserver *const drop_observer);
+        explicit MeshSessionManager(TransportServices &context, PeerTable &session_store, ActiveSequenceStore &active_sequences, PeerTransmitter &transmitter, MeshRouter &router, MeshConnectionHost &connection_host, PeerSequenceDropObserver *const drop_observer);
 
         /**
          * @brief Destructor.
@@ -179,7 +179,7 @@ namespace sss::communication
         /**
          * @brief Non-owning host notified of socket teardown events.
          */
-        MeshConnectionHost *m_connection_host;
+        MeshConnectionHost &m_connection_host;
 
         /**
          * @brief Non-owning observer attached to created PeerSession instances.

@@ -179,7 +179,7 @@ namespace sss::communication
         [[nodiscard]] int64_t extract_not_after_epoch_seconds(ASN1_TIME const *const not_after)
         {
             std::unique_ptr<ASN1_TIME, decltype(&ASN1_TIME_free)> epoch_time(ASN1_TIME_set_posix(nullptr, 0), &ASN1_TIME_free);
-            if (!epoch_time || (not_after == nullptr))
+            if ((epoch_time == nullptr) || (not_after == nullptr))
                 throw std::runtime_error("Failed to decode TLS certificate expiration timestamp");
 
             int difference_days = 0;
@@ -204,52 +204,42 @@ namespace sss::communication
 
     std::shared_ptr<TransportLayerSecurityCredentials const> TransportLayerSecurityCertificate::generate_in_memory(std::string const &hostname, std::chrono::steady_clock::time_point creation_time, std::chrono::seconds validity)
     {
-        EC_KEY *elliptic_curve_key = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
-        if (!elliptic_curve_key)
+        std::unique_ptr<EC_KEY, decltype(&EC_KEY_free)> elliptic_curve_key(EC_KEY_new_by_curve_name(NID_X9_62_prime256v1), &EC_KEY_free);
+        if (elliptic_curve_key == nullptr)
             throw std::runtime_error("Failed to allocate EC_KEY");
 
-        if (!EC_KEY_generate_key(elliptic_curve_key))
-        {
-            EC_KEY_free(elliptic_curve_key);
+        if (EC_KEY_generate_key(elliptic_curve_key.get()) != 1)
             throw std::runtime_error("Failed to generate EC key pair");
-        }
 
-        EVP_PKEY *private_key = EVP_PKEY_new();
-        if (!private_key || !EVP_PKEY_assign_EC_KEY(private_key, elliptic_curve_key))
-        {
-            if (private_key)
-                EVP_PKEY_free(private_key);
-            else
-                EC_KEY_free(elliptic_curve_key);
+        std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> private_key(EVP_PKEY_new(), &EVP_PKEY_free);
+        if ((private_key == nullptr) || (EVP_PKEY_assign_EC_KEY(private_key.get(), elliptic_curve_key.get()) != 1))
             throw std::runtime_error("Failed to assign EC key to EVP_PKEY");
-        }
+        // EVP_PKEY_assign_EC_KEY takes ownership of the EC_KEY upon returning 1.
+        (void)elliptic_curve_key.release();
 
-        X509 *x509_certificate = X509_new();
-        if (!x509_certificate)
-        {
-            EVP_PKEY_free(private_key);
+        std::unique_ptr<X509, decltype(&X509_free)> x509_certificate(X509_new(), &X509_free);
+        if (x509_certificate == nullptr)
             throw std::runtime_error("Failed to allocate X509 structure");
-        }
 
-        X509_set_version(x509_certificate, X509_VERSION_THREE); // X509v3 for extensions
-        ASN1_INTEGER_set(X509_get_serialNumber(x509_certificate), X509_SERIAL_NUMBER);
+        X509_set_version(x509_certificate.get(), X509_VERSION_THREE); // X509v3 for extensions
+        ASN1_INTEGER_set(X509_get_serialNumber(x509_certificate.get()), X509_SERIAL_NUMBER);
         std::time_t current_epoch_time = std::time(nullptr);
         long const total_validity_seconds = std::max<long>(2L, static_cast<long>(validity.count()));
         long const skew_seconds = std::min<long>(X509_CLOCK_SKEW_TOLERANCE_SECONDS, (total_validity_seconds / 2L));
         long const forward_seconds = (total_validity_seconds - skew_seconds);
-        X509_time_adj_ex(X509_get_notBefore(x509_certificate), 0, -skew_seconds, &current_epoch_time);
-        X509_time_adj_ex(X509_get_notAfter(x509_certificate), 0, forward_seconds, &current_epoch_time);
+        X509_time_adj_ex(X509_get_notBefore(x509_certificate.get()), 0, -skew_seconds, &current_epoch_time);
+        X509_time_adj_ex(X509_get_notAfter(x509_certificate.get()), 0, forward_seconds, &current_epoch_time);
 
-        X509_set_pubkey(x509_certificate, private_key);
+        X509_set_pubkey(x509_certificate.get(), private_key.get());
 
-        X509_NAME *subject_name = X509_get_subject_name(x509_certificate);
+        X509_NAME *subject_name = X509_get_subject_name(x509_certificate.get());
         X509_NAME_add_entry_by_txt(subject_name, "C", MBSTRING_ASC, reinterpret_cast<unsigned char const *>("US"), -1, -1, 0);
         X509_NAME_add_entry_by_txt(subject_name, "O", MBSTRING_ASC, reinterpret_cast<unsigned char const *>("SSS"), -1, -1, 0);
 
         std::string const unbracketed_hostname = strip_brackets(hostname);
         std::string const effective_common_name = (unbracketed_hostname.empty() ? "localhost" : unbracketed_hostname);
         X509_NAME_add_entry_by_txt(subject_name, "CN", MBSTRING_ASC, reinterpret_cast<unsigned char const *>(effective_common_name.c_str()), -1, -1, 0);
-        X509_set_issuer_name(x509_certificate, subject_name);
+        X509_set_issuer_name(x509_certificate.get(), subject_name);
 
         // Construct dynamic Subject Alternative Name (SAN) list
         std::string subject_alternative_names = "DNS:localhost,IP:127.0.0.1,IP:::1";
@@ -262,46 +252,49 @@ namespace sss::communication
         }
 
         // Auto-detect network interface IP addresses
-        struct ifaddrs *interface_address_list = nullptr;
-        if ((getifaddrs(&interface_address_list) == 0) && (interface_address_list != nullptr))
+        struct ifaddrs *raw_interface_address_list = nullptr;
+        if (getifaddrs(&raw_interface_address_list) == 0)
         {
-            std::set<std::string> discovered_ip_addresses;
-            for (struct ifaddrs *current_interface = interface_address_list; current_interface != nullptr; current_interface = current_interface->ifa_next)
+            std::unique_ptr<struct ifaddrs, decltype(&freeifaddrs)> interface_address_list(raw_interface_address_list, &freeifaddrs);
+            if (interface_address_list != nullptr)
             {
-                if (current_interface->ifa_addr == nullptr)
-                    continue;
-
-                int const address_family = current_interface->ifa_addr->sa_family;
-                if (address_family == AF_INET)
+                std::set<std::string> discovered_ip_addresses;
+                for (struct ifaddrs *current_interface = interface_address_list.get(); current_interface != nullptr; current_interface = current_interface->ifa_next)
                 {
-                    char ipv4_buffer[INET_ADDRSTRLEN];
-                    auto const *socket_address_ipv4 = reinterpret_cast<struct sockaddr_in const *>(current_interface->ifa_addr);
-                    if (inet_ntop(AF_INET, &(socket_address_ipv4->sin_addr), ipv4_buffer, sizeof(ipv4_buffer)) != nullptr)
+                    if (current_interface->ifa_addr == nullptr)
+                        continue;
+
+                    int const address_family = current_interface->ifa_addr->sa_family;
+                    if (address_family == AF_INET)
                     {
-                        std::string const ip_string(ipv4_buffer);
-                        if ((ip_string != "127.0.0.1") && discovered_ip_addresses.insert(ip_string).second)
+                        char ipv4_buffer[INET_ADDRSTRLEN];
+                        auto const *socket_address_ipv4 = reinterpret_cast<struct sockaddr_in const *>(current_interface->ifa_addr);
+                        if (inet_ntop(AF_INET, &(socket_address_ipv4->sin_addr), ipv4_buffer, sizeof(ipv4_buffer)) != nullptr)
                         {
-                            subject_alternative_names += ",IP:";
-                            subject_alternative_names += ip_string;
+                            std::string const ip_string(ipv4_buffer);
+                            if ((ip_string != "127.0.0.1") && discovered_ip_addresses.insert(ip_string).second)
+                            {
+                                subject_alternative_names += ",IP:";
+                                subject_alternative_names += ip_string;
+                            }
                         }
                     }
-                }
-                else if (address_family == AF_INET6)
-                {
-                    char ipv6_buffer[INET6_ADDRSTRLEN];
-                    auto const *socket_address_ipv6 = reinterpret_cast<struct sockaddr_in6 const *>(current_interface->ifa_addr);
-                    if (inet_ntop(AF_INET6, &(socket_address_ipv6->sin6_addr), ipv6_buffer, sizeof(ipv6_buffer)) != nullptr)
+                    else if (address_family == AF_INET6)
                     {
-                        std::string const ip6_string(ipv6_buffer);
-                        if ((ip6_string != "::1") && (ip6_string.find('%') == std::string::npos) && discovered_ip_addresses.insert(ip6_string).second)
+                        char ipv6_buffer[INET6_ADDRSTRLEN];
+                        auto const *socket_address_ipv6 = reinterpret_cast<struct sockaddr_in6 const *>(current_interface->ifa_addr);
+                        if (inet_ntop(AF_INET6, &(socket_address_ipv6->sin6_addr), ipv6_buffer, sizeof(ipv6_buffer)) != nullptr)
                         {
-                            subject_alternative_names += ",IP:";
-                            subject_alternative_names += ip6_string;
+                            std::string const ip6_string(ipv6_buffer);
+                            if ((ip6_string != "::1") && (ip6_string.find('%') == std::string::npos) && discovered_ip_addresses.insert(ip6_string).second)
+                            {
+                                subject_alternative_names += ",IP:";
+                                subject_alternative_names += ip6_string;
+                            }
                         }
                     }
                 }
             }
-            freeifaddrs(interface_address_list);
         }
 
         if (!unbracketed_hostname.empty() && (unbracketed_hostname != "localhost") && (unbracketed_hostname != detected_system_hostname))
@@ -322,89 +315,47 @@ namespace sss::communication
 
         X509V3_CTX extension_context;
         X509V3_set_ctx_nodb(&extension_context);
-        X509V3_set_ctx(&extension_context, x509_certificate, x509_certificate, nullptr, nullptr, 0);
-        X509_EXTENSION *x509_extension = X509V3_EXT_nconf_nid(nullptr, &extension_context, NID_subject_alt_name, subject_alternative_names.c_str());
+        X509V3_set_ctx(&extension_context, x509_certificate.get(), x509_certificate.get(), nullptr, nullptr, 0);
+        std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> x509_extension(X509V3_EXT_nconf_nid(nullptr, &extension_context, NID_subject_alt_name, subject_alternative_names.c_str()), &X509_EXTENSION_free);
         if (x509_extension == nullptr)
-        {
-            X509_free(x509_certificate);
-            EVP_PKEY_free(private_key);
             throw std::runtime_error("Failed to allocate Subject Alternative Name extension for X509 certificate");
-        }
 
-        if (X509_add_ext(x509_certificate, x509_extension, -1) != 1)
-        {
-            X509_EXTENSION_free(x509_extension);
-            X509_free(x509_certificate);
-            EVP_PKEY_free(private_key);
+        if (X509_add_ext(x509_certificate.get(), x509_extension.get(), -1) != 1)
             throw std::runtime_error("Failed to add Subject Alternative Name extension to X509 certificate");
-        }
-        X509_EXTENSION_free(x509_extension);
+        x509_extension.reset();
 
-        if (!X509_sign(x509_certificate, private_key, EVP_sha256()))
-        {
-            X509_free(x509_certificate);
-            EVP_PKEY_free(private_key);
+        if (X509_sign(x509_certificate.get(), private_key.get(), EVP_sha256()) == 0)
             throw std::runtime_error("Failed to sign self-signed X509 certificate");
-        }
 
         // Serialize Private Key to RAM
-        BIO *key_bio = BIO_new(BIO_s_mem());
+        std::unique_ptr<BIO, decltype(&BIO_free)> key_bio(BIO_new(BIO_s_mem()), &BIO_free);
         if (key_bio == nullptr)
-        {
-            X509_free(x509_certificate);
-            EVP_PKEY_free(private_key);
             throw std::runtime_error("Failed to allocate memory BIO for private key");
-        }
-        if (PEM_write_bio_PrivateKey(key_bio, private_key, nullptr, nullptr, 0, nullptr, nullptr) != 1)
-        {
-            BIO_free(key_bio);
-            X509_free(x509_certificate);
-            EVP_PKEY_free(private_key);
+        if (PEM_write_bio_PrivateKey(key_bio.get(), private_key.get(), nullptr, nullptr, 0, nullptr, nullptr) != 1)
             throw std::runtime_error("Failed to write private key to memory BIO");
-        }
+
         BUF_MEM *key_buffer_pointer = nullptr;
-        BIO_get_mem_ptr(key_bio, &key_buffer_pointer);
+        BIO_get_mem_ptr(key_bio.get(), &key_buffer_pointer);
         if ((key_buffer_pointer == nullptr) || (key_buffer_pointer->data == nullptr) || (key_buffer_pointer->length == 0))
-        {
-            BIO_free(key_bio);
-            X509_free(x509_certificate);
-            EVP_PKEY_free(private_key);
             throw std::runtime_error("Failed to extract private key PEM string from memory BIO");
-        }
         std::string const private_key_pem_string(key_buffer_pointer->data, key_buffer_pointer->length);
-        BIO_free(key_bio);
+        key_bio.reset();
 
         // Serialize Certificate to RAM
-        BIO *certificate_bio = BIO_new(BIO_s_mem());
+        std::unique_ptr<BIO, decltype(&BIO_free)> certificate_bio(BIO_new(BIO_s_mem()), &BIO_free);
         if (certificate_bio == nullptr)
-        {
-            X509_free(x509_certificate);
-            EVP_PKEY_free(private_key);
             throw std::runtime_error("Failed to allocate memory BIO for certificate");
-        }
-        if (PEM_write_bio_X509(certificate_bio, x509_certificate) != 1)
-        {
-            BIO_free(certificate_bio);
-            X509_free(x509_certificate);
-            EVP_PKEY_free(private_key);
+        if (PEM_write_bio_X509(certificate_bio.get(), x509_certificate.get()) != 1)
             throw std::runtime_error("Failed to write certificate to memory BIO");
-        }
+
         BUF_MEM *certificate_buffer_pointer = nullptr;
-        BIO_get_mem_ptr(certificate_bio, &certificate_buffer_pointer);
+        BIO_get_mem_ptr(certificate_bio.get(), &certificate_buffer_pointer);
         if ((certificate_buffer_pointer == nullptr) || (certificate_buffer_pointer->data == nullptr) || (certificate_buffer_pointer->length == 0))
-        {
-            BIO_free(certificate_bio);
-            X509_free(x509_certificate);
-            EVP_PKEY_free(private_key);
             throw std::runtime_error("Failed to extract certificate PEM string from memory BIO");
-        }
         std::string const certificate_pem_string(certificate_buffer_pointer->data, certificate_buffer_pointer->length);
-        BIO_free(certificate_bio);
+        certificate_bio.reset();
 
-        CertificateSha256Hash const fingerprint = compute_x509_sha256(x509_certificate);
-
-        X509_free(x509_certificate);
-        EVP_PKEY_free(private_key);
+        CertificateSha256Hash const fingerprint = compute_x509_sha256(x509_certificate.get());
 
         auto credentials = std::make_shared<TransportLayerSecurityCredentials>();
         credentials->certificate_pem = std::move(certificate_pem_string);
@@ -423,12 +374,12 @@ namespace sss::communication
         std::string private_key_pem = read_pem_file_contents(private_key_path, "TLS private key");
 
         std::unique_ptr<BIO, decltype(&BIO_free)> certificate_bio(BIO_new_mem_buf(certificate_pem.data(), static_cast<int>(certificate_pem.size())), &BIO_free);
-        if (!certificate_bio)
+        if (certificate_bio == nullptr)
             throw std::runtime_error("Failed to allocate memory BIO for TLS certificate file validation");
 
         ERR_clear_error();
         std::unique_ptr<X509, decltype(&X509_free)> leaf_certificate(PEM_read_bio_X509(certificate_bio.get(), nullptr, nullptr, nullptr), &X509_free);
-        if (!leaf_certificate)
+        if (leaf_certificate == nullptr)
         {
             ERR_clear_error();
             throw std::runtime_error("Failed to parse PEM X.509 certificate from file: " + certificate_path.string());
@@ -438,7 +389,7 @@ namespace sss::communication
         do
         {
             std::unique_ptr<X509, decltype(&X509_free)> chain_certificate(PEM_read_bio_X509(certificate_bio.get(), nullptr, nullptr, nullptr), &X509_free);
-            if (!chain_certificate)
+            if (chain_certificate == nullptr)
             {
                 unsigned long const last_error = ERR_peek_last_error();
                 bool const is_normal_end = ((last_error == 0UL) || ((ERR_GET_LIB(last_error) == ERR_LIB_PEM) && (ERR_GET_REASON(last_error) == PEM_R_NO_START_LINE)));
@@ -457,12 +408,12 @@ namespace sss::communication
         int64_t const not_after_epoch_seconds = extract_not_after_epoch_seconds(not_after);
 
         std::unique_ptr<BIO, decltype(&BIO_free)> key_bio(BIO_new_mem_buf(private_key_pem.data(), static_cast<int>(private_key_pem.size())), &BIO_free);
-        if (!key_bio)
+        if (key_bio == nullptr)
             throw std::runtime_error("Failed to allocate memory BIO for TLS private key file validation");
 
         ERR_clear_error();
         std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> private_key(PEM_read_bio_PrivateKey(key_bio.get(), nullptr, nullptr, nullptr), &EVP_PKEY_free);
-        if (!private_key)
+        if (private_key == nullptr)
         {
             ERR_clear_error();
             throw std::runtime_error("Failed to parse PEM private key from file: " + private_key_path.string());
@@ -502,7 +453,7 @@ namespace sss::communication
                 auto const refresh_threshold = std::max(std::chrono::milliseconds(500), (std::chrono::duration_cast<std::chrono::milliseconds>(rotation_interval_snapshot) / 2));
                 auto const check_interval = std::min(std::chrono::duration_cast<std::chrono::milliseconds>(CERTIFICATE_CHECK_INTERVAL), refresh_threshold);
 
-                if (!this->m_staged_credentials)
+                if (this->m_staged_credentials == nullptr)
                     need_generate = true;
                 else
                 {
@@ -517,11 +468,11 @@ namespace sss::communication
                         this->m_worker_condition_variable.wait_for(stage_lock, check_interval,
                                                                    [this]()
                                                                    {
-                                                                       return (this->m_stop_worker.load(std::memory_order_acquire) || !this->m_staged_credentials);
+                                                                       return (this->m_stop_worker.load(std::memory_order_acquire) || (this->m_staged_credentials == nullptr));
                                                                    });
                         if (this->m_stop_worker.load(std::memory_order_acquire))
                             break;
-                        if (!this->m_staged_credentials)
+                        if (this->m_staged_credentials == nullptr)
                         {
                             need_generate = true;
                             hostname_snapshot = this->m_hostname;
@@ -679,7 +630,7 @@ namespace sss::communication
                 this->m_private_key_path = std::move(other.m_private_key_path);
                 this->m_certificate_file_identity = other.m_certificate_file_identity;
                 this->m_private_key_file_identity = other.m_private_key_file_identity;
-                if (this->m_active_credentials)
+                if (this->m_active_credentials != nullptr)
                     this->m_retired_credentials.push_back(std::move(this->m_active_credentials));
                 for (auto &retired_credential : other.m_retired_credentials)
                     this->m_retired_credentials.push_back(std::move(retired_credential));
@@ -707,14 +658,14 @@ namespace sss::communication
     {
         static std::string const empty_certificate;
         std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
-        return (this->m_active_credentials ? this->m_active_credentials->certificate_pem : empty_certificate);
+        return ((this->m_active_credentials != nullptr) ? this->m_active_credentials->certificate_pem : empty_certificate);
     }
 
     std::string const &TransportLayerSecurityCertificate::private_key_pem() const noexcept
     {
         static std::string const empty_private_key;
         std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
-        return (this->m_active_credentials ? this->m_active_credentials->private_key_pem : empty_private_key);
+        return ((this->m_active_credentials != nullptr) ? this->m_active_credentials->private_key_pem : empty_private_key);
     }
 
     std::shared_ptr<TransportLayerSecurityCredentials const> TransportLayerSecurityCertificate::active_credentials() const noexcept
@@ -736,7 +687,7 @@ namespace sss::communication
             return (!file_identities_equal(current_certificate_identity, this->m_certificate_file_identity) || !file_identities_equal(current_private_key_identity, this->m_private_key_file_identity));
         }
 
-        if (!this->m_active_credentials)
+        if (this->m_active_credentials == nullptr)
             return true;
         auto const elapsed_duration = (current_time - this->m_active_credentials->creation_time);
         return (elapsed_duration >= this->m_rotation_interval);
@@ -763,7 +714,7 @@ namespace sss::communication
             {
                 std::shared_ptr<TransportLayerSecurityCredentials const> reloaded_credentials = TransportLayerSecurityCertificate::load_and_validate_from_files(certificate_path_snapshot, private_key_path_snapshot, current_time);
                 std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
-                if (this->m_active_credentials)
+                if (this->m_active_credentials != nullptr)
                 {
                     if (this->m_retired_credentials.size() >= MAXIMUM_RETIRED_CREDENTIALS)
                         this->m_retired_credentials.erase(this->m_retired_credentials.begin());
@@ -790,14 +741,14 @@ namespace sss::communication
             hostname_snapshot = this->m_hostname;
             validity_duration_snapshot = this->m_validity_duration;
             rotation_interval_snapshot = this->m_rotation_interval;
-            if (this->m_staged_credentials)
+            if (this->m_staged_credentials != nullptr)
             {
                 next_credentials = std::move(this->m_staged_credentials);
                 this->m_staged_credentials = nullptr;
             }
         }
 
-        if (next_credentials)
+        if (next_credentials != nullptr)
         {
             if ((current_time >= next_credentials->creation_time) && ((current_time - next_credentials->creation_time) >= rotation_interval_snapshot))
             {
@@ -805,7 +756,7 @@ namespace sss::communication
             }
             else
             {
-                auto updated_credentials = std::make_shared<TransportLayerSecurityCredentials>(*next_credentials);
+                auto updated_credentials = std::make_shared<TransportLayerSecurityCredentials>(*(next_credentials.get()));
                 updated_credentials->creation_time = current_time;
                 next_credentials = std::move(updated_credentials);
             }
@@ -815,12 +766,12 @@ namespace sss::communication
             next_credentials = TransportLayerSecurityCertificate::generate_in_memory(hostname_snapshot, current_time, validity_duration_snapshot);
         }
 
-        if (!next_credentials || next_credentials->certificate_pem.empty() || next_credentials->private_key_pem.empty())
+        if ((next_credentials == nullptr) || next_credentials->certificate_pem.empty() || next_credentials->private_key_pem.empty())
             throw std::runtime_error("TLS certificate rotation failed: generated credentials are invalid");
 
         {
             std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
-            if (this->m_active_credentials)
+            if (this->m_active_credentials != nullptr)
             {
                 if (this->m_retired_credentials.size() >= MAXIMUM_RETIRED_CREDENTIALS)
                     this->m_retired_credentials.erase(this->m_retired_credentials.begin());
@@ -867,7 +818,7 @@ namespace sss::communication
     bool TransportLayerSecurityCertificate::is_expired(std::time_t const current_epoch_time) const noexcept
     {
         std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
-        if (!this->m_active_credentials)
+        if (this->m_active_credentials == nullptr)
             return true;
 
         return ((this->m_active_credentials->not_after_epoch_seconds > 0) && (static_cast<int64_t>(current_epoch_time) >= this->m_active_credentials->not_after_epoch_seconds));
@@ -877,10 +828,10 @@ namespace sss::communication
     {
         std::vector<CertificateSha256Hash> hashes;
         std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
-        if (this->m_active_credentials)
+        if (this->m_active_credentials != nullptr)
             hashes.push_back(this->m_active_credentials->sha256_hash);
 
-        if ((this->m_source_mode == CertificateSourceMode::SELF_SIGNED) && this->m_staged_credentials)
+        if ((this->m_source_mode == CertificateSourceMode::SELF_SIGNED) && (this->m_staged_credentials != nullptr))
         {
             if (hashes.empty() || (hashes.front() != this->m_staged_credentials->sha256_hash))
                 hashes.push_back(this->m_staged_credentials->sha256_hash);

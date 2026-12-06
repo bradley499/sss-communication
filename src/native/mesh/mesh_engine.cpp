@@ -95,9 +95,9 @@ namespace sss::communication
                 if (session == nullptr)
                     return core::IncomingSubjectFilterAction::ALLOW;
 
-                if (subject.has_value() && !subject->empty())
+                if (subject.has_value() && !subject.value().empty())
                 {
-                    if (!session->limit().incoming.is_allowed(*subject))
+                    if (!session->limit().incoming.is_allowed(subject.value()))
                     {
                         session->record_dropped_sequence(source_identifier, sequence_number);
                         return core::IncomingSubjectFilterAction::DROP_SESSION_ONLY;
@@ -119,7 +119,7 @@ namespace sss::communication
             [[nodiscard]] bool is_strict_passing_active() const override
             {
                 for (std::unique_ptr<PeerSession> const &peer_session : this->m_session_store.sessions())
-                    if (peer_session && peer_session->is_handshake_completed() && (peer_session->limit().passing.is_strict() || peer_session->limit().passing.has_restrictions()))
+                    if ((peer_session != nullptr) && peer_session->is_handshake_completed() && (peer_session->limit().passing.is_strict() || peer_session->limit().passing.has_restrictions()))
                         return true;
                 return false;
             }
@@ -138,7 +138,7 @@ namespace sss::communication
 
                 for (std::unique_ptr<PeerSession> const &peer_session : this->m_session_store.sessions())
                 {
-                    if (!peer_session || !peer_session->is_handshake_completed())
+                    if ((peer_session == nullptr) || !peer_session->is_handshake_completed())
                         continue;
 
                     if ((peer_session->endpoint_identifier() == ingress_endpoint) || (peer_session->remote_identifier() == source_identifier))
@@ -276,9 +276,9 @@ namespace sss::communication
           m_inbound_receiver(inbound_receiver),
           m_session_store(&context.reactor()),
           m_active_sequences(context),
-          m_transmitter(context, this->m_session_store, this),
-          m_router(context, this->m_session_store, this->m_active_sequences, this->m_transmitter, inbound_receiver, this),
-          m_session_manager(context, this->m_session_store, this->m_active_sequences, this->m_transmitter, this->m_router, this, this)
+          m_transmitter(context, this->m_session_store, *this),
+          m_router(context, this->m_session_store, this->m_active_sequences, this->m_transmitter, inbound_receiver, *this),
+          m_session_manager(context, this->m_session_store, this->m_active_sequences, this->m_transmitter, this->m_router, *this, this)
     {
     }
 
@@ -519,7 +519,7 @@ namespace sss::communication
     {
         (void)subject;
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_session_store.sessions())
-            if (peer_session && peer_session->is_handshake_completed() && (peer_session->limit().passing.is_strict() || peer_session->limit().passing.has_restrictions()))
+            if ((peer_session != nullptr) && peer_session->is_handshake_completed() && (peer_session->limit().passing.is_strict() || peer_session->limit().passing.has_restrictions()))
                 return true;
         return false;
     }
