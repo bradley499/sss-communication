@@ -141,3 +141,108 @@ TEST(MeshSessionsAndHandshakeSuite, SynchronizeActiveSequencesFiltersAndCapacity
     ASSERT_NE(peer->peek_next_chunk(), nullptr);
     EXPECT_EQ(peer->peek_next_chunk()->sequence_number(), 12ULL);
 }
+
+/**
+ * @brief Verify unknown_peers policy rejects disallowed unknown peers and applies fallback limits when allowed.
+ */
+TEST(MeshSessionsAndHandshakeSuite, UnknownPeersRejectAndFallbackLimitEnforcement)
+{
+    std::filesystem::path const temporary_directory = (std::filesystem::temp_directory_path() / "sss_tests");
+    std::filesystem::create_directories(temporary_directory);
+
+    std::filesystem::path const deny_configuration_path = (temporary_directory / "sh_unknown_deny.yaml");
+    {
+        std::ofstream configuration_stream(deny_configuration_path);
+        configuration_stream << "listen_port: 35305\n"
+                             << "known_peers:\n"
+                             << "  - hostname: \"127.0.0.1\"\n"
+                             << "    port: 4701\n"
+                             << "    limit:\n"
+                             << "      incoming:\n"
+                             << "        allow:\n"
+                             << "          - \"known/topic\"\n"
+                             << "unknown_peers:\n"
+                             << "  allowed: false\n"
+                             << "  limit:\n"
+                             << "    incoming:\n"
+                             << "      allow:\n"
+                             << "        - \"unknown/unused\"\n";
+    }
+
+    TestCommunicationManager deny_manager(deny_configuration_path);
+    CommunicationTestAccess::set_node_identifier_bytes(deny_manager, make_session_node_id(0x10U));
+    deny_manager.process(1U);
+    std::vector<core::TransportHandle> initial_handles;
+    for (std::unique_ptr<PeerSession> const &existing_session : deny_manager.peer_sessions())
+        if (existing_session != nullptr)
+            initial_handles.push_back(existing_session->transport_handle());
+    for (core::TransportHandle const initial_handle : initial_handles)
+        deny_manager.mesh_engine().on_connection_destroyed(initial_handle);
+
+    core::TransportHandle const unknown_handle = core::make_transport_handle(0x6401ULL);
+    PeerSession *const unknown_session = CommunicationTestAccess::register_mock_peer(deny_manager, unknown_handle, "127.0.0.1", false, PeerLimit{}, false);
+    ASSERT_NE(unknown_session, nullptr);
+
+    core::DecodedHandshakeFrame unknown_frame;
+    unknown_frame.source_identifier = make_session_node_id(0x51U);
+    unknown_frame.has_listen_port = true;
+    unknown_frame.listen_port = 4702U;
+    unknown_frame.is_supported_protocol_version = true;
+
+    EXPECT_FALSE(deny_manager.peer_session_manager().handle_handshake(unknown_handle, core::TransportHandle::INVALID, unknown_session, unknown_frame));
+    EXPECT_TRUE(deny_manager.peer_sessions().empty());
+
+    core::TransportHandle const portless_handle = core::make_transport_handle(0x6402ULL);
+    PeerSession *const portless_session = CommunicationTestAccess::register_mock_peer(deny_manager, portless_handle, "127.0.0.1", false, PeerLimit{}, false);
+    ASSERT_NE(portless_session, nullptr);
+
+    core::DecodedHandshakeFrame portless_frame;
+    portless_frame.source_identifier = make_session_node_id(0x52U);
+    portless_frame.has_listen_port = false;
+    portless_frame.is_supported_protocol_version = true;
+
+    EXPECT_FALSE(deny_manager.peer_session_manager().handle_handshake(portless_handle, core::TransportHandle::INVALID, portless_session, portless_frame));
+    EXPECT_TRUE(deny_manager.peer_sessions().empty());
+
+    core::TransportHandle const known_handle = core::make_transport_handle(0x6403ULL);
+    PeerSession *const known_session = CommunicationTestAccess::register_mock_peer(deny_manager, known_handle, "127.0.0.1", false, PeerLimit{}, false);
+    ASSERT_NE(known_session, nullptr);
+
+    core::DecodedHandshakeFrame known_frame;
+    known_frame.source_identifier = make_session_node_id(0x53U);
+    known_frame.has_listen_port = true;
+    known_frame.listen_port = 4701U;
+    known_frame.is_supported_protocol_version = true;
+
+    EXPECT_TRUE(deny_manager.peer_session_manager().handle_handshake(known_handle, core::TransportHandle::INVALID, known_session, known_frame));
+    ASSERT_EQ(deny_manager.peer_sessions().size(), 1U);
+    EXPECT_TRUE(known_session->limit().incoming.is_allowed("known/topic"));
+    EXPECT_FALSE(known_session->limit().incoming.is_allowed("other/topic"));
+
+    std::filesystem::path const allow_configuration_path = (temporary_directory / "sh_unknown_allow.yaml");
+    {
+        std::ofstream configuration_stream(allow_configuration_path);
+        configuration_stream << "listen_port: 35306\n"
+                             << "unknown_peers:\n"
+                             << "  allowed: true\n"
+                             << "  limit:\n"
+                             << "    incoming:\n"
+                             << "      allow:\n"
+                             << "        - \"unknown/in\"\n"
+                             << "    outgoing:\n"
+                             << "      disallow:\n"
+                             << "        - \"unknown/secret\"\n";
+    }
+
+    TestCommunicationManager allow_manager(allow_configuration_path);
+    core::TransportHandle const accepted_unknown_handle = core::make_transport_handle(0x6404ULL);
+    PeerSession *const accepted_unknown_session = CommunicationTestAccess::register_mock_peer(allow_manager, accepted_unknown_handle, "127.0.0.1", false, PeerLimit{}, false);
+    ASSERT_NE(accepted_unknown_session, nullptr);
+
+    EXPECT_TRUE(allow_manager.peer_session_manager().handle_handshake(accepted_unknown_handle, core::TransportHandle::INVALID, accepted_unknown_session, unknown_frame));
+    ASSERT_EQ(allow_manager.peer_sessions().size(), 1U);
+    EXPECT_TRUE(accepted_unknown_session->limit().incoming.is_allowed("unknown/in"));
+    EXPECT_FALSE(accepted_unknown_session->limit().incoming.is_allowed("other/in"));
+    EXPECT_FALSE(accepted_unknown_session->limit().outgoing.is_allowed("unknown/secret"));
+    EXPECT_TRUE(accepted_unknown_session->limit().outgoing.is_allowed("unknown/public"));
+}

@@ -26,6 +26,7 @@ The configuration file expects a YAML document with the following properties:
 |`deduplication_cache_size`|`number`|`10000`|*Optional* - Maximum number of recent message sequence entries retained in the deduplication cache.|
 |`reliable_stream_pool_size`|`number`|`4`|*Optional* - Number of persistent unidirectional reliable WebTransport streams maintained per connected peer (valid range: `1` to `64`). Messages route by subject hash to provide strict per-subject FIFO ordering without cross-subject head-of-line blocking.|
 |`known_peers`|Sequence of mappings (`hostname`, `port`, optional `limit`) or sequence of scalar strings (`"hostname:port"`)|`[]`|*Optional* - Initial peer network endpoints and directional subject limits.|
+|`unknown_peers`|Mapping (`allowed` boolean, optional `limit`)|`{ allowed: true }` (permissive)|*Optional* - Connection policy and fallback directional subject limits applied to incoming peers not listed in `known_peers`.|
 |`arena_size_bytes`|`number`|`67108864` (64 MB)|*Optional* - The static memory arena capacity in bytes.|
 |`buffer_size_bytes`|`number`|`65536` (64 KB)|*Optional* - The fixed memory slot size in bytes.|
 |`maximum_heap_overflow_bytes`|`number`|`134217728` (128 MB)|*Optional* - Maximum allowable dynamic heap fallback memory during traffic bursts. Setting `0` disables runtime heap fallback and enforces startup-only fixed-budget preallocation.|
@@ -81,6 +82,19 @@ communication:
             - "control/commands"
     - hostname: "192.168.1.11"
       port: 4433
+  unknown_peers:
+    allowed: true
+    limit:
+      incoming:
+        disallow:
+          - "admin/commands"
+      passing:
+        strict: true
+        disallow:
+          - "internal/diagnostics"
+      outgoing:
+        allow:
+          - "public/telemetry"
   arena_size_bytes: 67108864
   buffer_size_bytes: 65536
   maximum_heap_overflow_bytes: 134217728
@@ -115,7 +129,7 @@ communication:
 ```
 
 ### Directional Subject Filtering (`limit`)
-Each configured peer in `known_peers` can specify an optional `limit` map. This enables granular access control and topic isolation across three independent traffic directions:
+Each configured peer in `known_peers` - as well as the `unknown_peers` fallback policy - can specify an optional `limit` map. If an incoming peer matches a `known_peers` entry, that entry's `limit` applies; otherwise, `unknown_peers.allowed` governs whether the connection is accepted, and `unknown_peers.limit` applies when accepted. This enables granular access control and topic isolation across three independent traffic directions:
 
 | Direction | Traffic Flow | Enforcement Point | Behavior When Rejected |
 | :--- | :--- | :--- | :--- |

@@ -64,6 +64,35 @@ namespace sss::communication
         }
 
         /**
+         * @brief Find the configured known peer matching the incoming peer IP address and listen port.
+         * @param known_peers Configured known peer endpoints.
+         * @param ip_address_string Peer IP address reported by the transport layer.
+         * @param remote_listen_port Peer listen port declared in the handshake frame.
+         * @returns Pointer to matching PeerEndpoint, or nullptr if none matched.
+         */
+        [[nodiscard]] PeerEndpoint const *find_matching_known_peer(std::vector<PeerEndpoint> const &known_peers, std::string const &ip_address_string, uint16_t const remote_listen_port)
+        {
+            if (remote_listen_port == 0U)
+                return nullptr;
+
+            std::string const remote_endpoint_address = format_peer_address(ip_address_string, remote_listen_port);
+            for (PeerEndpoint const &configured_peer : known_peers)
+            {
+                if (configured_peer.port() != remote_listen_port)
+                    continue;
+
+                std::string const &configured_ip_address = configured_peer.resolved_ip_address();
+                std::string const &configured_hostname = configured_peer.hostname();
+                bool const matches_concrete_address = ((!configured_ip_address.empty() && (configured_ip_address == ip_address_string)) || (!configured_hostname.empty() && (configured_hostname == ip_address_string)) || (!ip_address_string.empty() && (configured_peer.canonical_address() == remote_endpoint_address)) || (!ip_address_string.empty() && ((!configured_ip_address.empty() && is_loopback_address(configured_ip_address)) || (!configured_hostname.empty() && is_loopback_address(configured_hostname))) && is_loopback_address(ip_address_string)));
+                bool const matches_unspecified_listener = is_unspecified_ip_address(ip_address_string);
+                if (matches_concrete_address || matches_unspecified_listener)
+                    return &configured_peer;
+            }
+
+            return nullptr;
+        }
+
+        /**
          * @brief Check whether any active session matches the target port on a loopback interface.
          * @param session_store Session store to inspect.
          * @param port_suffix Port string formatted with leading colon.
@@ -128,7 +157,7 @@ namespace sss::communication
             if (peer_address.rfind("::ffff:", 0) == 0)
                 peer_address = peer_address.substr(IPV4_MAPPED_IPV6_PREFIX_LENGTH);
 
-            std::unique_ptr<PeerSession> new_session = std::make_unique<PeerSession>(websocket_instance, peer_address, false, this->m_context.configuration().maximum_pending_packets_per_peer(), PeerLimit{}, this->m_context.configuration().reliable_stream_pool_size());
+            std::unique_ptr<PeerSession> new_session = std::make_unique<PeerSession>(websocket_instance, peer_address, false, this->m_context.configuration().maximum_pending_packets_per_peer(), this->m_context.configuration().unknown_peer_limit(), this->m_context.configuration().reliable_stream_pool_size());
             new_session->set_drop_observer(this->m_drop_observer);
             session_target = this->m_session_store.insert(websocket_instance, std::move(new_session));
         }
@@ -383,7 +412,7 @@ namespace sss::communication
         if (peer_address_string.rfind("::ffff:", 0) == 0)
             peer_address_string = peer_address_string.substr(IPV4_MAPPED_IPV6_PREFIX_LENGTH);
 
-        std::unique_ptr<PeerSession> new_session = std::make_unique<PeerSession>(session_websocket_instance, peer_address_string, false, this->m_context.configuration().maximum_pending_packets_per_peer(), PeerLimit{}, this->m_context.configuration().reliable_stream_pool_size());
+        std::unique_ptr<PeerSession> new_session = std::make_unique<PeerSession>(session_websocket_instance, peer_address_string, false, this->m_context.configuration().maximum_pending_packets_per_peer(), this->m_context.configuration().unknown_peer_limit(), this->m_context.configuration().reliable_stream_pool_size());
         new_session->set_drop_observer(this->m_drop_observer);
         return this->m_session_store.insert(session_websocket_instance, std::move(new_session));
     }
@@ -406,6 +435,17 @@ namespace sss::communication
         std::string ip_address_string = this->m_context.reactor().peer_address_string(websocket_instance);
         if (ip_address_string.rfind("::ffff:", 0) == 0)
             ip_address_string = ip_address_string.substr(IPV4_MAPPED_IPV6_PREFIX_LENGTH);
+
+        uint16_t const remote_listen_port = ((handshake_frame.has_listen_port && (handshake_frame.listen_port > 0U) && (handshake_frame.listen_port <= 65535U)) ? static_cast<uint16_t>(handshake_frame.listen_port) : 0U);
+        PeerEndpoint const *const matched_known_peer = find_matching_known_peer(this->m_context.configuration().known_peers(), ip_address_string, remote_listen_port);
+
+        PeerSession *const pre_check_session = ((session != nullptr) ? session : this->m_session_store.find(websocket_instance));
+        bool const is_inbound_session = ((pre_check_session == nullptr) || !pre_check_session->is_outbound());
+        if (is_inbound_session && (matched_known_peer == nullptr) && !this->m_context.configuration().allow_unknown_peers())
+        {
+            this->disconnect_and_destroy_streams(websocket_instance, stream_websocket_instance);
+            return false;
+        }
 
         core::TransportHandle destroy_target_websocket_instance = core::TransportHandle::INVALID;
         std::vector<core::TransportHandle> destroy_target_child_streams;
@@ -522,7 +562,7 @@ namespace sss::communication
         PeerSession *session_target = this->m_session_store.find(websocket_instance);
         if (session_target == nullptr)
         {
-            std::unique_ptr<PeerSession> new_session = std::make_unique<PeerSession>(websocket_instance, ip_address_string, false, this->m_context.configuration().maximum_pending_packets_per_peer(), PeerLimit{}, this->m_context.configuration().reliable_stream_pool_size());
+            std::unique_ptr<PeerSession> new_session = std::make_unique<PeerSession>(websocket_instance, ip_address_string, false, this->m_context.configuration().maximum_pending_packets_per_peer(), this->m_context.configuration().unknown_peer_limit(), this->m_context.configuration().reliable_stream_pool_size());
             new_session->set_drop_observer(this->m_drop_observer);
             session_target = this->m_session_store.insert(websocket_instance, std::move(new_session));
             this->send_handshake_internal(websocket_instance);
@@ -540,37 +580,29 @@ namespace sss::communication
 
         session_target->set_remote_identifier(source_identifier);
 
-        if (handshake_frame.has_listen_port && (handshake_frame.listen_port > 0) && (handshake_frame.listen_port <= 65535))
+        if (remote_listen_port > 0U)
         {
-            uint16_t const remote_listen_port = static_cast<uint16_t>(handshake_frame.listen_port);
             std::string const remote_endpoint_address = format_peer_address(ip_address_string, remote_listen_port);
 
             if (!session_target->is_outbound())
                 session_target->set_peer_address(remote_endpoint_address);
+        }
 
-            for (PeerEndpoint const &configured_peer : this->m_context.configuration().known_peers())
+        if (matched_known_peer != nullptr)
+        {
+            session_target->set_limit(matched_known_peer->limit());
+            std::string const configured_hostname_address = format_peer_address(matched_known_peer->hostname(), remote_listen_port);
+            this->m_session_store.clear_reconnect_cooldown(configured_hostname_address);
+            if (!matched_known_peer->resolved_ip_address().empty())
             {
-                if (configured_peer.port() != remote_listen_port)
-                    continue;
-
-                std::string const &configured_ip_address = configured_peer.resolved_ip_address();
-                std::string const &configured_hostname = configured_peer.hostname();
-                bool const matches = ((!configured_ip_address.empty() && (configured_ip_address == ip_address_string)) || (!configured_hostname.empty() && (configured_hostname == ip_address_string)) || (!ip_address_string.empty() && (configured_peer.canonical_address() == remote_endpoint_address)) || (!ip_address_string.empty() && ((!configured_ip_address.empty() && is_loopback_address(configured_ip_address)) || (!configured_hostname.empty() && is_loopback_address(configured_hostname))) && is_loopback_address(ip_address_string)));
-
-                if (matches)
-                {
-                    session_target->set_limit(configured_peer.limit());
-                    std::string const configured_hostname_address = format_peer_address(configured_peer.hostname(), remote_listen_port);
-                    this->m_session_store.clear_reconnect_cooldown(configured_hostname_address);
-                    if (!configured_peer.resolved_ip_address().empty())
-                    {
-                        std::string const configured_ip_endpoint = format_peer_address(configured_peer.resolved_ip_address(), remote_listen_port);
-                        this->m_session_store.clear_reconnect_cooldown(configured_ip_endpoint);
-                    }
-                    this->m_session_store.clear_reconnect_cooldown(configured_peer.canonical_address());
-                    break;
-                }
+                std::string const configured_ip_endpoint = format_peer_address(matched_known_peer->resolved_ip_address(), remote_listen_port);
+                this->m_session_store.clear_reconnect_cooldown(configured_ip_endpoint);
             }
+            this->m_session_store.clear_reconnect_cooldown(matched_known_peer->canonical_address());
+        }
+        else if (!session_target->is_outbound())
+        {
+            session_target->set_limit(this->m_context.configuration().unknown_peer_limit());
         }
 
         this->m_session_store.clear_reconnect_cooldown(session_target->peer_address());

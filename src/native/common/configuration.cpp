@@ -267,6 +267,76 @@ namespace sss::communication
         }
 
         /**
+         * @brief Default flag permitting incoming connections from peers absent from known_peers.
+         */
+        constexpr bool DEFAULT_ALLOW_UNKNOWN_PEERS = true;
+
+        /**
+         * @brief Validate and return the optional unknown_peers YAML mapping node.
+         * @param node The parent configuration YAML node.
+         * @returns Validated unknown_peers mapping node, or an empty node if absent or null.
+         * @throws std::invalid_argument If unknown_peers is not a mapping or contains unsupported keys.
+         */
+        YAML::Node validate_unknown_peers_mapping(YAML::Node const &node)
+        {
+            if (!node["unknown_peers"] || node["unknown_peers"].IsNull())
+                return YAML::Node{};
+
+            YAML::Node const unknown_node = node["unknown_peers"];
+            if (!unknown_node.IsMap())
+                throw std::invalid_argument("unknown_peers must be a mapping with 'allowed' or 'limit'");
+
+            for (auto const &entry : unknown_node)
+            {
+                std::string const key = entry.first.as<std::string>();
+                if ((key != "allowed") && (key != "limit"))
+                    throw std::invalid_argument("Unknown key in unknown_peers mapping: " + key + " (expected 'allowed' or 'limit')");
+            }
+
+            return unknown_node;
+        }
+
+        /**
+         * @brief Extract the allowed boolean flag from the optional unknown_peers configuration block.
+         * @param node The parent configuration YAML node.
+         * @returns True if unknown peers are allowed, false otherwise.
+         * @throws std::invalid_argument If unknown_peers or its allowed field is malformed.
+         */
+        bool read_unknown_peers_allowed(YAML::Node const &node)
+        {
+            YAML::Node const unknown_node = validate_unknown_peers_mapping(node);
+            if (!unknown_node || !unknown_node["allowed"] || unknown_node["allowed"].IsNull())
+                return DEFAULT_ALLOW_UNKNOWN_PEERS;
+
+            if (!unknown_node["allowed"].IsScalar())
+                throw std::invalid_argument("unknown_peers.allowed must be a boolean scalar");
+
+            try
+            {
+                return unknown_node["allowed"].as<bool>();
+            }
+            catch (YAML::Exception const &exception)
+            {
+                throw std::invalid_argument("unknown_peers.allowed must be a valid boolean: " + std::string(exception.what()));
+            }
+        }
+
+        /**
+         * @brief Extract directional subject limits from the optional unknown_peers configuration block.
+         * @param node The parent configuration YAML node.
+         * @returns Parsed PeerLimit for unknown peers, or default permissive limits if omitted.
+         * @throws std::invalid_argument If unknown_peers or its limit mapping is malformed.
+         */
+        PeerLimit read_unknown_peers_limit(YAML::Node const &node)
+        {
+            YAML::Node const unknown_node = validate_unknown_peers_mapping(node);
+            if (!unknown_node || !unknown_node["limit"] || unknown_node["limit"].IsNull())
+                return PeerLimit{};
+
+            return read_peer_limit(unknown_node["limit"]);
+        }
+
+        /**
          * @brief Resolve the configuration YAML node, extracting optional communication root mapping.
          * @param node The input parsed YAML node.
          * @returns The resolved configuration node.
@@ -481,6 +551,8 @@ namespace sss::communication
     Configuration::Configuration(YAML::Node const &node, bool const /* is_resolved */)
         : m_listen_port(read_field<uint16_t>(node, "listen_port", DEFAULT_LISTEN_PORT)),
           m_known_peers(read_known_peers(node)),
+          m_allow_unknown_peers(read_unknown_peers_allowed(node)),
+          m_unknown_peer_limit(read_unknown_peers_limit(node)),
           m_arena_size_bytes(read_field<uint64_t>(node, "arena_size_bytes", DEFAULT_ARENA_SIZE_BYTES)),
           m_buffer_size_bytes(read_field<uint32_t>(node, "buffer_size_bytes", DEFAULT_BUFFER_SIZE_BYTES)),
           m_maximum_heap_overflow_bytes(read_field<uint64_t>(node, "maximum_heap_overflow_bytes", DEFAULT_MAXIMUM_HEAP_OVERFLOW_BYTES)),
@@ -610,6 +682,16 @@ namespace sss::communication
     std::vector<PeerEndpoint> const &Configuration::known_peers() const noexcept
     {
         return this->m_known_peers;
+    }
+
+    bool Configuration::allow_unknown_peers() const noexcept
+    {
+        return this->m_allow_unknown_peers;
+    }
+
+    PeerLimit const &Configuration::unknown_peer_limit() const noexcept
+    {
+        return this->m_unknown_peer_limit;
     }
 
     uint64_t Configuration::arena_size_bytes() const noexcept

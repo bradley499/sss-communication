@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 set(PROJECT_NAME sss-communication)
 project(${PROJECT_NAME}
         LANGUAGES C CXX
-        VERSION 0.2.2
+        VERSION 0.3.0
         DESCRIPTION "A peer-to-peer mesh networking library for distributed applications using WebTransport")
 
 include(GNUInstallDirs)

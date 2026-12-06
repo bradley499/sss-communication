@@ -2071,3 +2071,103 @@ TEST(IntegrationSuite, PersistentReliableStreamSustainedMultiMegabyteBurst)
     EXPECT_EQ(sender_session->reliable_stream_lane(0).stream_handle, persistent_stream_handle);
     EXPECT_EQ(sender_session->active_stream_handles().size(), 1u);
 }
+
+/**
+ * @brief Verify end-to-end unknown_peers rejection when disallowed and directional subject limit enforcement when allowed.
+ */
+TEST(IntegrationSuite, UnknownPeersPolicyRejectAndLimitEnforcement)
+{
+    // Part 1: Reject unknown inbound peers while accepting configured known peers.
+    std::filesystem::path const deny_config = create_node_config("it_unknown_deny_node1", 34541, {"127.0.0.1:34542"});
+    {
+        std::ofstream append_stream(deny_config, std::ios::app);
+        append_stream << "unknown_peers:\n"
+                      << "  allowed: false\n";
+    }
+    auto const known_config = create_node_config("it_unknown_known_node2", 34542, {"127.0.0.1:34541"});
+    auto const stranger_config = create_node_config("it_unknown_stranger_node3", 34543, {"127.0.0.1:34541"});
+
+    CommunicationManager node1(deny_config);
+    CommunicationManager node2(known_config);
+    CommunicationManager node3(stranger_config);
+
+    std::vector<CommunicationManager *> reject_nodes = {&node1, &node2, &node3};
+    auto const reject_deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(1500));
+    bool known_connected = false;
+    while (std::chrono::steady_clock::now() < reject_deadline)
+    {
+        step_nodes(reject_nodes, 1, 1);
+        if ((CommunicationTestAccess::connected_peers_count(node1) == 1u) && (CommunicationTestAccess::connected_peers_count(node2) == 1u))
+            known_connected = true;
+        if (known_connected && (CommunicationTestAccess::connected_peers_count(node3) == 0u) && ((std::chrono::steady_clock::now() + std::chrono::milliseconds(900)) < reject_deadline))
+            break;
+    }
+
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node1), 1u);
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node2), 1u);
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node3), 0u);
+
+    std::vector<uint8_t> const known_payload = {0x42U, 0x43U};
+    EXPECT_TRUE(node2.broadcast("known/greeting", known_payload, ReliabilityMode::RELIABLE));
+    std::optional<Message> received_from_known;
+    for (std::size_t iteration_index = 0; iteration_index < 100; ++iteration_index)
+    {
+        step_nodes(reject_nodes, 1, 1);
+        received_from_known = node1.pop_message();
+        if (received_from_known.has_value())
+            break;
+    }
+    ASSERT_TRUE(received_from_known.has_value());
+    EXPECT_EQ(received_from_known->subject, "known/greeting");
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node3), 0u);
+    EXPECT_FALSE(node3.broadcast("stranger/blocked", known_payload, ReliabilityMode::RELIABLE));
+
+    // Part 2: Accept unknown inbound peers when allowed and enforce directional unknown_peers.limit rules.
+    std::filesystem::path const limit_config = create_node_config("it_unknown_limit_node4", 34544, {});
+    {
+        std::ofstream append_stream(limit_config, std::ios::app);
+        append_stream << "unknown_peers:\n"
+                      << "  allowed: true\n"
+                      << "  limit:\n"
+                      << "    incoming:\n"
+                      << "      allow:\n"
+                      << "        - \"unknown/in\"\n"
+                      << "    outgoing:\n"
+                      << "      allow:\n"
+                      << "        - \"unknown/out\"\n";
+    }
+    auto const dialer_config = create_node_config("it_unknown_dialer_node5", 34545, {"127.0.0.1:34544"});
+
+    CommunicationManager node4(limit_config);
+    CommunicationManager node5(dialer_config);
+
+    std::vector<CommunicationManager *> limit_nodes = {&node4, &node5};
+    ASSERT_TRUE(wait_for_connections(limit_nodes, 1, std::chrono::milliseconds(2000)));
+
+    EXPECT_TRUE(node5.broadcast("blocked/in", known_payload, ReliabilityMode::RELIABLE));
+    EXPECT_TRUE(node5.broadcast("unknown/in", known_payload, ReliabilityMode::RELIABLE));
+    EXPECT_FALSE(node4.broadcast("blocked/out", known_payload, ReliabilityMode::RELIABLE));
+    EXPECT_TRUE(node4.broadcast("unknown/out", known_payload, ReliabilityMode::RELIABLE));
+
+    std::optional<Message> received_node4;
+    std::optional<Message> received_node5;
+    for (std::size_t iteration_index = 0; iteration_index < 100; ++iteration_index)
+    {
+        step_nodes(limit_nodes, 1, 1);
+        if (!received_node4.has_value())
+            received_node4 = node4.pop_message();
+        if (!received_node5.has_value())
+            received_node5 = node5.pop_message();
+        if (received_node4.has_value() && received_node5.has_value())
+            break;
+    }
+
+    ASSERT_TRUE(received_node4.has_value());
+    EXPECT_EQ(received_node4->subject, "unknown/in");
+    ASSERT_TRUE(received_node5.has_value());
+    EXPECT_EQ(received_node5->subject, "unknown/out");
+
+    step_nodes(limit_nodes, 15, 1);
+    EXPECT_FALSE(node4.pop_message().has_value());
+    EXPECT_FALSE(node5.pop_message().has_value());
+}

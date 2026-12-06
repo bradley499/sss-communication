@@ -209,3 +209,48 @@ TEST(ConfigurationAndApiSuite, ScheduledEventManagerPeriodicExecutionAndExceptio
     manager.clear();
     EXPECT_TRUE(manager.is_empty());
 }
+
+/**
+ * @brief Verify default, custom, and invalid unknown_peers configuration parsing and validation.
+ */
+TEST(ConfigurationAndApiSuite, UnknownPeersConfigurationParsingAndValidation)
+{
+    YAML::Node const default_yaml = YAML::Load("listen_port: 35210\n");
+    Configuration const default_configuration(default_yaml);
+    EXPECT_TRUE(default_configuration.allow_unknown_peers());
+    EXPECT_FALSE(default_configuration.unknown_peer_limit().incoming.has_restrictions());
+    EXPECT_FALSE(default_configuration.unknown_peer_limit().passing.has_restrictions());
+    EXPECT_FALSE(default_configuration.unknown_peer_limit().outgoing.has_restrictions());
+
+    YAML::Node const restricted_yaml = YAML::Load(
+        "communication:\n"
+        "  listen_port: 35211\n"
+        "  unknown_peers:\n"
+        "    allowed: false\n"
+        "    limit:\n"
+        "      incoming:\n"
+        "        allow:\n"
+        "          - \"telemetry/public\"\n"
+        "      passing:\n"
+        "        strict: true\n"
+        "        disallow:\n"
+        "          - \"internal/secret\"\n"
+        "      outgoing:\n"
+        "        allow:\n"
+        "          - \"control/status\"\n");
+    Configuration const restricted_configuration(restricted_yaml);
+    EXPECT_FALSE(restricted_configuration.allow_unknown_peers());
+    EXPECT_TRUE(restricted_configuration.unknown_peer_limit().incoming.is_allowed("telemetry/public"));
+    EXPECT_FALSE(restricted_configuration.unknown_peer_limit().incoming.is_allowed("telemetry/private"));
+    EXPECT_TRUE(restricted_configuration.unknown_peer_limit().passing.is_strict());
+    EXPECT_FALSE(restricted_configuration.unknown_peer_limit().passing.is_allowed("internal/secret"));
+    EXPECT_TRUE(restricted_configuration.unknown_peer_limit().passing.is_allowed("public/event"));
+    EXPECT_TRUE(restricted_configuration.unknown_peer_limit().outgoing.is_allowed("control/status"));
+    EXPECT_FALSE(restricted_configuration.unknown_peer_limit().outgoing.is_allowed("control/other"));
+
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers: 123\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers:\n  bogus: true\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers:\n  allowed: [1, 2]\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers:\n  allowed: not_a_bool\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers:\n  limit:\n    incoming:\n      allow: [\"a\"]\n      disallow: [\"b\"]\n")), std::invalid_argument);
+}
