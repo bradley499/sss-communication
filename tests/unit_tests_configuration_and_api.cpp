@@ -222,22 +222,21 @@ TEST(ConfigurationAndApiSuite, UnknownPeersConfigurationParsingAndValidation)
     EXPECT_FALSE(default_configuration.unknown_peer_limit().passing.has_restrictions());
     EXPECT_FALSE(default_configuration.unknown_peer_limit().outgoing.has_restrictions());
 
-    YAML::Node const restricted_yaml = YAML::Load(
-        "communication:\n"
-        "  listen_port: 35211\n"
-        "  unknown_peers:\n"
-        "    allowed: false\n"
-        "    limit:\n"
-        "      incoming:\n"
-        "        allow:\n"
-        "          - \"telemetry/public\"\n"
-        "      passing:\n"
-        "        strict: true\n"
-        "        disallow:\n"
-        "          - \"internal/secret\"\n"
-        "      outgoing:\n"
-        "        allow:\n"
-        "          - \"control/status\"\n");
+    YAML::Node const restricted_yaml = YAML::Load("communication:\n"
+                                                  "  listen_port: 35211\n"
+                                                  "  unknown_peers:\n"
+                                                  "    allowed: false\n"
+                                                  "    limit:\n"
+                                                  "      incoming:\n"
+                                                  "        allow:\n"
+                                                  "          - \"telemetry/public\"\n"
+                                                  "      passing:\n"
+                                                  "        strict: true\n"
+                                                  "        disallow:\n"
+                                                  "          - \"internal/secret\"\n"
+                                                  "      outgoing:\n"
+                                                  "        allow:\n"
+                                                  "          - \"control/status\"\n");
     Configuration const restricted_configuration(restricted_yaml);
     EXPECT_FALSE(restricted_configuration.allow_unknown_peers());
     EXPECT_TRUE(restricted_configuration.unknown_peer_limit().incoming.is_allowed("telemetry/public"));
@@ -253,4 +252,170 @@ TEST(ConfigurationAndApiSuite, UnknownPeersConfigurationParsingAndValidation)
     EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers:\n  allowed: [1, 2]\n")), std::invalid_argument);
     EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers:\n  allowed: not_a_bool\n")), std::invalid_argument);
     EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers:\n  limit:\n    incoming:\n      allow: [\"a\"]\n      disallow: [\"b\"]\n")), std::invalid_argument);
+}
+
+/**
+ * @brief Verify regex SubjectFilter matching, joined literal-and-regex behavior, UTF-8 support, and YAML validation.
+ */
+TEST(ConfigurationAndApiSuite, SubjectFilterRegexMatchingAndValidation)
+{
+    SubjectFilter const allow_filter(std::vector<SubjectFilterRule>{{"^telemetry/node-[0-9]+$", true}, {"exact.dot+literal[0]", false}, {"/foo/bar/", false}, {"^(?i)alert/.*$", true}, {"^emoji/[🔥🚀]$", true}}, std::vector<SubjectFilterRule>{});
+    EXPECT_TRUE(allow_filter.has_restrictions());
+    EXPECT_TRUE(allow_filter.is_allowed("telemetry/node-42"));
+    EXPECT_FALSE(allow_filter.is_allowed("telemetry/node-x"));
+    EXPECT_FALSE(allow_filter.is_allowed("prefix/telemetry/node-42"));
+    EXPECT_TRUE(allow_filter.is_allowed("exact.dot+literal[0]"));
+    EXPECT_FALSE(allow_filter.is_allowed("exactXdot+literal0"));
+    EXPECT_TRUE(allow_filter.is_allowed("/foo/bar/"));
+    EXPECT_FALSE(allow_filter.is_allowed("foo/bar"));
+    EXPECT_TRUE(allow_filter.is_allowed("ALERT/high"));
+    EXPECT_TRUE(allow_filter.is_allowed("alert/low"));
+    EXPECT_TRUE(allow_filter.is_allowed("emoji/🔥"));
+    EXPECT_TRUE(allow_filter.is_allowed("emoji/🚀"));
+    EXPECT_FALSE(allow_filter.is_allowed("emoji/🔥🚀"));
+    EXPECT_FALSE(allow_filter.is_allowed("other/topic"));
+    EXPECT_FALSE(allow_filter.is_allowed(""));
+
+    SubjectFilter const implicit_anchor_filter(std::vector<SubjectFilterRule>{{"sensor/[0-9]+", true}}, std::vector<SubjectFilterRule>{});
+    EXPECT_TRUE(implicit_anchor_filter.is_allowed("sensor/42"));
+    EXPECT_FALSE(implicit_anchor_filter.is_allowed("prefix/sensor/42"));
+    EXPECT_FALSE(implicit_anchor_filter.is_allowed("sensor/42/suffix"));
+    EXPECT_FALSE(implicit_anchor_filter.is_allowed("sensor/42\n"));
+
+    SubjectFilter const disallow_filter(std::vector<SubjectFilterRule>{}, std::vector<SubjectFilterRule>{{"^internal/.*$", true}, {"secret.key", false}, {"alerts/🔥", false}});
+    EXPECT_FALSE(disallow_filter.is_allowed("internal/health"));
+    EXPECT_FALSE(disallow_filter.is_allowed("secret.key"));
+    EXPECT_FALSE(disallow_filter.is_allowed("alerts/🔥"));
+    EXPECT_TRUE(disallow_filter.is_allowed("secretXkey"));
+    EXPECT_TRUE(disallow_filter.is_allowed("public/telemetry"));
+
+    EXPECT_THROW((void)SubjectFilter({""}, {}), std::invalid_argument);
+    EXPECT_THROW((void)SubjectFilter({}, {""}), std::invalid_argument);
+    EXPECT_THROW((void)SubjectFilter(std::vector<SubjectFilterRule>{{"", false}}, std::vector<SubjectFilterRule>{}), std::invalid_argument);
+    EXPECT_THROW((void)SubjectFilter(std::vector<SubjectFilterRule>{{"", true}}, std::vector<SubjectFilterRule>{}), std::invalid_argument);
+    EXPECT_THROW((void)SubjectFilter(std::vector<SubjectFilterRule>{{"[unclosed", true}}, std::vector<SubjectFilterRule>{}), std::invalid_argument);
+    EXPECT_THROW((void)SubjectFilter(std::vector<SubjectFilterRule>{{"(unclosed", true}}, std::vector<SubjectFilterRule>{}), std::invalid_argument);
+    EXPECT_THROW((void)SubjectFilter(std::vector<SubjectFilterRule>{{"foo)(bar", true}}, std::vector<SubjectFilterRule>{}), std::invalid_argument);
+
+    SubjectFilter const literal_only_allow({"a.b+c", "/foo/bar/", "a.b+c", "zeta/topic"}, {});
+    EXPECT_TRUE(literal_only_allow.is_allowed("a.b+c"));
+    EXPECT_TRUE(literal_only_allow.is_allowed("/foo/bar/"));
+    EXPECT_TRUE(literal_only_allow.is_allowed("zeta/topic"));
+    EXPECT_FALSE(literal_only_allow.is_allowed("aXb+c"));
+    EXPECT_FALSE(literal_only_allow.is_allowed("foo/bar"));
+
+    SubjectFilter const literal_only_disallow({}, {"a.b+c", "/foo/bar/", "a.b+c"});
+    EXPECT_FALSE(literal_only_disallow.is_allowed("a.b+c"));
+    EXPECT_FALSE(literal_only_disallow.is_allowed("/foo/bar/"));
+    EXPECT_TRUE(literal_only_disallow.is_allowed("aXb+c"));
+
+    SubjectFilter const extended_comment_filter(std::vector<SubjectFilterRule>{{"(?x) ^sensor/ [0-9]+ $ # sensor comment", true}, {"^cmd/ok$", true}}, std::vector<SubjectFilterRule>{});
+    EXPECT_TRUE(extended_comment_filter.is_allowed("sensor/42"));
+    EXPECT_TRUE(extended_comment_filter.is_allowed("cmd/ok"));
+    EXPECT_FALSE(extended_comment_filter.is_allowed("sensor/42\n"));
+    EXPECT_FALSE(extended_comment_filter.is_allowed("sensor/abc"));
+
+    SubjectFilter const branch_reset_filter(std::vector<SubjectFilterRule>{{"^([a-z]+)-\\1$", true}, {"^([0-9]+)-\\1$", true}, {"^(?<tag>[A-Z]+)-\\k<tag>$", true}, {"^(?<tag>[0-9]{3})_\\k<tag>$", true}}, std::vector<SubjectFilterRule>{});
+    EXPECT_TRUE(branch_reset_filter.is_allowed("ab-ab"));
+    EXPECT_TRUE(branch_reset_filter.is_allowed("42-42"));
+    EXPECT_TRUE(branch_reset_filter.is_allowed("SYS-SYS"));
+    EXPECT_TRUE(branch_reset_filter.is_allowed("123_123"));
+    EXPECT_FALSE(branch_reset_filter.is_allowed("ab-cd"));
+    EXPECT_FALSE(branch_reset_filter.is_allowed("42-99"));
+
+    SubjectFilter const allow_redos(std::vector<SubjectFilterRule>{{"^(a+)+$", true}}, std::vector<SubjectFilterRule>{});
+    SubjectFilter const disallow_redos(std::vector<SubjectFilterRule>{}, std::vector<SubjectFilterRule>{{"^(a+)+$", true}});
+    std::string const hostile_subject = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa!";
+    EXPECT_TRUE(allow_redos.is_allowed("aaa"));
+    EXPECT_FALSE(allow_redos.is_allowed("bbb"));
+    EXPECT_FALSE(allow_redos.is_allowed(hostile_subject));
+    EXPECT_FALSE(disallow_redos.is_allowed("aaa"));
+    EXPECT_TRUE(disallow_redos.is_allowed("bbb"));
+    EXPECT_FALSE(disallow_redos.is_allowed(hostile_subject));
+
+    EXPECT_THROW((void)Configuration(YAML::Load("communication:\n"
+                                                "  listen_port: 35219\n"
+                                                "  known_peers:\n"
+                                                "    - hostname: \"127.0.0.1\"\n"
+                                                "      port: 35220\n"
+                                                "      limit:\n"
+                                                "        incoming:\n"
+                                                "          allow:\n"
+                                                "            - \"\"\n")),
+                 std::invalid_argument);
+
+    YAML::Node const valid_yaml = YAML::Load("communication:\n"
+                                             "  listen_port: 35220\n"
+                                             "  known_peers:\n"
+                                             "    - hostname: \"127.0.0.1\"\n"
+                                             "      port: 35221\n"
+                                             "      limit:\n"
+                                             "        incoming:\n"
+                                             "          allow:\n"
+                                             "            - regex: \"^sensor/[0-9]+$\"\n"
+                                             "            - \"/exact/slashes/\"\n"
+                                             "  unknown_peers:\n"
+                                             "    allowed: true\n"
+                                             "    limit:\n"
+                                             "      passing:\n"
+                                             "        strict: true\n"
+                                             "        disallow:\n"
+                                             "          - regex: \"^private/.*$\"\n");
+    Configuration const valid_configuration(valid_yaml);
+    ASSERT_EQ(valid_configuration.known_peers().size(), 1U);
+    EXPECT_TRUE(valid_configuration.known_peers()[0U].limit().incoming.is_allowed("sensor/7"));
+    EXPECT_TRUE(valid_configuration.known_peers()[0U].limit().incoming.is_allowed("/exact/slashes/"));
+    EXPECT_FALSE(valid_configuration.known_peers()[0U].limit().incoming.is_allowed("exact/slashes"));
+    EXPECT_FALSE(valid_configuration.known_peers()[0U].limit().incoming.is_allowed("sensor/seven"));
+    EXPECT_FALSE(valid_configuration.unknown_peer_limit().passing.is_allowed("private/item"));
+    EXPECT_TRUE(valid_configuration.unknown_peer_limit().passing.is_allowed("public/item"));
+
+    EXPECT_THROW((void)Configuration(YAML::Load("communication:\n"
+                                                "  listen_port: 35222\n"
+                                                "  known_peers:\n"
+                                                "    - hostname: \"127.0.0.1\"\n"
+                                                "      port: 35223\n"
+                                                "      limit:\n"
+                                                "        outgoing:\n"
+                                                "          allow:\n"
+                                                "            - regex: \"[unclosed\"\n")),
+                 std::invalid_argument);
+
+    EXPECT_THROW((void)Configuration(YAML::Load("communication:\n"
+                                                "  listen_port: 35224\n"
+                                                "  unknown_peers:\n"
+                                                "    allowed: true\n"
+                                                "    limit:\n"
+                                                "      incoming:\n"
+                                                "        disallow:\n"
+                                                "          - regex: \"\"\n")),
+                 std::invalid_argument);
+
+    EXPECT_THROW((void)Configuration(YAML::Load("communication:\n"
+                                                "  listen_port: 35225\n"
+                                                "  unknown_peers:\n"
+                                                "    limit:\n"
+                                                "      incoming:\n"
+                                                "        allow:\n"
+                                                "          - bogus: \"x\"\n")),
+                 std::invalid_argument);
+
+    EXPECT_THROW((void)Configuration(YAML::Load("communication:\n"
+                                                "  listen_port: 35226\n"
+                                                "  unknown_peers:\n"
+                                                "    limit:\n"
+                                                "      incoming:\n"
+                                                "        allow:\n"
+                                                "          - regex: [1, 2]\n")),
+                 std::invalid_argument);
+
+    EXPECT_THROW((void)Configuration(YAML::Load("communication:\n"
+                                                "  listen_port: 35227\n"
+                                                "  unknown_peers:\n"
+                                                "    limit:\n"
+                                                "      incoming:\n"
+                                                "        allow:\n"
+                                                "          - regex: \"^a$\"\n"
+                                                "            extra: true\n")),
+                 std::invalid_argument);
 }

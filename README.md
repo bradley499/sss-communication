@@ -73,6 +73,7 @@ communication:
         incoming:
           allow:
             - "sensor/telemetry"
+            - regex: "^diagnostics/node-[0-9]+$"
         passing:
           strict: true
           disallow:
@@ -139,8 +140,15 @@ Each configured peer in `known_peers` - as well as the `unknown_peers` fallback 
 
 #### Filtering Semantics: `allow` vs. `disallow`
 Each directional block (`incoming`, `passing`, `outgoing`) accepts either an `allow` list or a `disallow` list:
-* **Whitelisting (`allow`)**: Only subjects matching an entry in `allow` (exact string equality) are accepted. All other subjects are rejected.
-* **Blacklisting (`disallow`)**: All subjects are accepted except the subjects matching an entry in `disallow` (exact string equality).
+* **Exact Literals vs. Regular Expressions**:
+  * Plain string items (e.g., `"sensor/telemetry"`, `"/literal/with/slashes/"`) are always exact full-string literals with regex metacharacters treated literally and zero escaping needed.
+  * Exact literals are sorted and deduplicated into a zero-allocation binary search table evaluated before any regex matching, bypassing PCRE2 completely when a filter contains only literal strings.
+  * Mapping items (`- regex: "^telemetry/.*$"`) are compiled as full-subject UTF-8 PCRE2 regular expressions (`PCRE2_DOTALL | PCRE2_UTF | PCRE2_MATCH_INVALID_UTF | PCRE2_DUPNAMES`, supporting Unicode/emoji code points, inline modifiers such as `(?i)` and `(?x)`, and branch-reset capture groups across rules).
+  * Multiple regular expression entries in an `allow` or `disallow` list are joined into a single branch-reset anchored PCRE2 pattern and JIT-compiled once at startup for single-pass evaluation.
+* **Bounded Execution & Fail-Closed Guard**: Regex evaluations run with strict backtracking step and depth limits (`10,000` match steps, depth `1,000`). If a pattern exceeds runtime limits or encounters an internal PCRE2 error, evaluation fails closed (`false`) in both `allow` and `disallow` modes.
+* **Whitelisting (`allow`)**: Only subjects matching an entry in `allow` are accepted. All other subjects are rejected.
+* **Blacklisting (`disallow`)**: All subjects are accepted except subjects matching an entry in `disallow`.
+* **Startup Validation**: Empty literal or regex patterns, invalid PCRE2 syntax, and malformed rule mappings throw `std::invalid_argument` during startup.
 * **Empty Subjects**: Messages with an empty subject are rejected unconditionally on outbound broadcast, wire ingress, and shared memory ingress paths.
 * **Mutual Exclusivity**: You cannot define both `allow` and `disallow` within the same directional block. The parser throws an exception during startup if both lists contain entries.
 * **Permissive Default**: If a directional block is omitted, or contains an empty list, all subjects are permitted across that direction.

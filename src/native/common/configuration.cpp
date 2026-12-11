@@ -60,11 +60,53 @@ namespace sss::communication
         }
 
         /**
+         * @brief Parse one allow or disallow rule sequence into literal and regex SubjectFilterRule items.
+         * @param sequence_node YAML sequence node for allow or disallow entries.
+         * @param field_name Field label used in validation error messages.
+         * @returns Vector of parsed SubjectFilterRule entries.
+         * @throws std::invalid_argument If the node is not a sequence or contains malformed items.
+         */
+        std::vector<SubjectFilterRule> read_subject_filter_rules(YAML::Node const &sequence_node, std::string const &field_name)
+        {
+            if (!sequence_node.IsSequence())
+                throw std::invalid_argument(field_name + " must be a sequence of subject strings or { regex: ... } mappings");
+
+            std::vector<SubjectFilterRule> rules;
+            rules.reserve(sequence_node.size());
+
+            for (YAML::Node const &item : sequence_node)
+            {
+                if (item.IsScalar())
+                {
+                    rules.push_back(SubjectFilterRule{item.as<std::string>(), false});
+                    continue;
+                }
+
+                if (item.IsMap())
+                {
+                    if ((item.size() != 1U) || !item["regex"])
+                        throw std::invalid_argument("Mapping entry in " + field_name + " must contain only a 'regex' key");
+
+                    YAML::Node const regex_node = item["regex"];
+                    if (!regex_node.IsScalar() || regex_node.IsNull())
+                        throw std::invalid_argument("'regex' value in " + field_name + " must be a string");
+
+                    rules.push_back(SubjectFilterRule{regex_node.as<std::string>(), true});
+                    continue;
+                }
+
+                throw std::invalid_argument("Each entry in " + field_name + " must be a string or a { regex: ... } mapping");
+            }
+
+            return rules;
+        }
+
+        /**
          * @brief Read a subject filter containing optional allow and disallow lists.
          * @param node The parent YAML node for the directional filter.
          * @param allow_strict Flag indicating whether strict passing configuration is allowed.
          * @returns Constructed SubjectFilter instance.
-         * @throws std::invalid_argument If allow or disallow is not a sequence of strings, or if both contain entries, or if unknown keys exist.
+         * @throws std::invalid_argument If allow or disallow is malformed, or if both contain entries, or if unknown keys exist.
          */
         SubjectFilter read_subject_filter(YAML::Node const &node, bool const allow_strict = false)
         {
@@ -82,36 +124,16 @@ namespace sss::communication
                 }
             }
 
-            std::vector<std::string> allowed_subjects;
-            std::vector<std::string> disallowed_subjects;
+            std::vector<SubjectFilterRule> allowed_rules;
+            std::vector<SubjectFilterRule> disallowed_rules;
 
             if (node["allow"])
-            {
-                if (!node["allow"].IsSequence())
-                    throw std::invalid_argument("allow must always be a sequence of strings");
-
-                for (YAML::Node const &item : node["allow"])
-                {
-                    if (!item.IsScalar())
-                        throw std::invalid_argument("Each entry in allow must be a string");
-                    allowed_subjects.push_back(item.as<std::string>());
-                }
-            }
+                allowed_rules = read_subject_filter_rules(node["allow"], "allow");
 
             if (node["disallow"])
-            {
-                if (!node["disallow"].IsSequence())
-                    throw std::invalid_argument("disallow must always be a sequence of strings");
+                disallowed_rules = read_subject_filter_rules(node["disallow"], "disallow");
 
-                for (YAML::Node const &item : node["disallow"])
-                {
-                    if (!item.IsScalar())
-                        throw std::invalid_argument("Each entry in disallow must be a string");
-                    disallowed_subjects.push_back(item.as<std::string>());
-                }
-            }
-
-            SubjectFilter filter(allowed_subjects, disallowed_subjects);
+            SubjectFilter filter(allowed_rules, disallowed_rules);
             if (allow_strict && node["strict"])
             {
                 if (!node["strict"].IsScalar())
