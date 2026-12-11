@@ -393,18 +393,18 @@ namespace sss::communication
          */
         template <typename SendCallable> std::size_t drain_pending_shared_memory_signals(SendCallable &&send_function) noexcept
         {
-            if (!this->m_pending_shared_memory_signals.has_value() || this->m_pending_shared_memory_signals->empty())
+            if (!this->m_pending_shared_memory_signals.has_value() || this->m_pending_shared_memory_signals.value().empty())
                 return 0;
 
             std::size_t drained_count = 0;
-            while (!this->m_pending_shared_memory_signals->empty())
+            while (!this->m_pending_shared_memory_signals.value().empty())
             {
-                SharedMemorySignalSendResult const result = send_function(this->m_pending_shared_memory_signals->front());
+                SharedMemorySignalSendResult const result = send_function(this->m_pending_shared_memory_signals.value().front());
                 if (result == SharedMemorySignalSendResult::WOULD_BLOCK)
                     break;
 
                 SharedMemorySignalPacket discarded{};
-                (void)this->m_pending_shared_memory_signals->try_pop(discarded);
+                (void)this->m_pending_shared_memory_signals.value().try_pop(discarded);
                 ++drained_count;
             }
             return drained_count;

@@ -21,7 +21,7 @@ namespace sss::communication
           m_shared_memory_signal_channel(nullptr),
           m_mesh_core(this->m_configuration, generate_random_universally_unique_identifier()),
           m_reactor(this->m_configuration.tls_certificate_path(), this->m_configuration.tls_private_key_path()),
-          m_transport_context(this->m_configuration, this->m_mesh_core, &this->m_reactor, this->m_shared_memory_manager, &this->m_simulated_clock_offset_milliseconds, this->m_machine_boot_identifier, &this->m_shared_memory_signal_channel),
+          m_transport_context(this->m_configuration, this->m_mesh_core, this->m_reactor, this->m_shared_memory_manager, &this->m_simulated_clock_offset_milliseconds, this->m_machine_boot_identifier, &this->m_shared_memory_signal_channel),
           m_mesh_engine(this->m_transport_context, this),
           m_staged_message(std::nullopt),
           m_backpressure_inbound_queue(this->m_configuration.maximum_inbound_backpressure_queue_size()),
@@ -84,7 +84,7 @@ namespace sss::communication
         }
         catch (...)
         {
-            this->m_is_destroying = true;
+            this->m_is_destroying.store(true, std::memory_order_release);
             this->m_reactor.destroy();
             this->m_shared_memory_signal_channel.reset();
             this->m_shared_memory_manager.reset();
@@ -102,7 +102,7 @@ namespace sss::communication
             this->m_poll_condition_variable.wait(poll_lock,
                                                  [this]()
                                                  {
-                                                     return !this->m_is_poll_active;
+                                                     return !this->m_is_poll_active.load(std::memory_order_acquire);
                                                  });
             this->m_poll_condition_variable.notify_all();
         }
@@ -159,15 +159,15 @@ namespace sss::communication
         if (this->m_is_destroying.load(std::memory_order_acquire))
             return false;
 
-        if (this->m_is_poll_active && this->is_poll_leader_thread())
+        if (this->m_is_poll_active.load(std::memory_order_acquire) && this->is_poll_leader_thread())
         {
             poll_lock.unlock();
             return this->m_mesh_engine.broadcast(std::string(subject), payload_data, payload_size, reliability_mode);
         }
 
-        if (!this->m_is_poll_active)
+        if (!this->m_is_poll_active.load(std::memory_order_acquire))
         {
-            this->m_is_poll_active = true;
+            this->m_is_poll_active.store(true, std::memory_order_release);
             this->m_poll_leader_thread_identifier.store(std::this_thread::get_id(), std::memory_order_release);
             poll_lock.unlock();
 
@@ -368,7 +368,7 @@ namespace sss::communication
         if (!poll_lock.owns_lock())
             poll_lock.lock();
         this->m_poll_leader_thread_identifier.store(std::thread::id{}, std::memory_order_release);
-        this->m_is_poll_active = false;
+        this->m_is_poll_active.store(false, std::memory_order_release);
         ++this->m_poll_generation;
         this->m_poll_condition_variable.notify_all();
     }
@@ -389,10 +389,10 @@ namespace sss::communication
             if (this->m_is_destroying.load(std::memory_order_acquire))
                 return false;
 
-            if (!this->m_is_poll_active)
+            if (!this->m_is_poll_active.load(std::memory_order_acquire))
             {
                 // Become the active leader poller
-                this->m_is_poll_active = true;
+                this->m_is_poll_active.store(true, std::memory_order_release);
                 this->m_active_poll_deadline = caller_deadline;
                 this->m_poll_leader_thread_identifier.store(std::this_thread::get_id(), std::memory_order_release);
 
@@ -479,7 +479,7 @@ namespace sss::communication
                 this->m_poll_condition_variable.wait_for(poll_lock, wait_duration,
                                                          [this, observed_generation]()
                                                          {
-                                                             return ((this->m_poll_generation != observed_generation) || !this->m_is_poll_active || this->m_is_destroying.load(std::memory_order_acquire));
+                                                             return ((this->m_poll_generation != observed_generation) || !this->m_is_poll_active.load(std::memory_order_acquire) || this->m_is_destroying.load(std::memory_order_acquire));
                                                          });
             }
             else
@@ -522,9 +522,9 @@ namespace sss::communication
         }
 
         std::unique_lock<std::mutex> poll_lock(this->m_poll_mutex);
-        if (!this->m_is_poll_active && !this->m_is_destroying.load(std::memory_order_acquire))
+        if (!this->m_is_poll_active.load(std::memory_order_acquire) && !this->m_is_destroying.load(std::memory_order_acquire))
         {
-            this->m_is_poll_active = true;
+            this->m_is_poll_active.store(true, std::memory_order_release);
             this->m_poll_leader_thread_identifier.store(std::this_thread::get_id(), std::memory_order_release);
             poll_lock.unlock();
 
@@ -567,7 +567,7 @@ namespace sss::communication
             return;
 
         std::unique_lock<std::mutex> poll_lock(this->m_poll_mutex);
-        if (this->m_is_poll_active && !this->is_poll_leader_thread())
+        if (this->m_is_poll_active.load(std::memory_order_acquire) && !this->is_poll_leader_thread())
         {
             std::lock_guard<std::mutex> boundary_lock(this->m_boundary_mutex);
             this->m_pending_connect_endpoints.push_back(peer_endpoint);

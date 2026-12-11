@@ -204,10 +204,10 @@ TEST(QueueAndDescriptorsSuite, TransportServicesAccessorsAndSimulatedClock)
     std::atomic<int64_t> clock_offset_milliseconds(0);
     NodeIdentifier const boot_identifier = get_machine_boot_identifier();
 
-    TransportServices services(configuration, mesh_core, &reactor, shared_memory_manager, &clock_offset_milliseconds, boot_identifier, &signal_channel);
+    TransportServices services(configuration, mesh_core, reactor, shared_memory_manager, &clock_offset_milliseconds, boot_identifier, &signal_channel);
     EXPECT_EQ(&services.configuration(), &configuration);
     EXPECT_EQ(&services.mesh_core(), &mesh_core);
-    EXPECT_EQ(services.reactor_pointer(), &reactor);
+    EXPECT_EQ(&services.reactor(), &reactor);
     EXPECT_EQ(services.node_identifier_bytes(), test_node_identifier);
     EXPECT_EQ(services.machine_boot_identifier(), boot_identifier);
     EXPECT_EQ(services.shared_memory_manager(), nullptr);

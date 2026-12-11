@@ -36,7 +36,7 @@ namespace sss::communication
         }
     } // namespace
 
-    PeerTransmitter::PeerTransmitter(TransportServices &context, PeerTable &session_store, MeshConnectionHost *const connection_host)
+    PeerTransmitter::PeerTransmitter(TransportServices &context, PeerTable &session_store, MeshConnectionHost &connection_host)
         : m_context(context),
           m_session_store(session_store),
           m_connection_host(connection_host),
@@ -76,13 +76,13 @@ namespace sss::communication
             session->for_each_queued_chunk(
                 [session, control_channel_stalled, use_triggered_lane_first, &triggered_lane_index, &stalled_lanes, &pumped_lanes_this_round, &first_control_chunk, &front_is_eligible_control, &checked_front, &triggered_lane_chunk, &first_unpumped_lane_chunk, &first_unpumped_lane_index, &first_fallback_lane_chunk, &first_fallback_lane_index](std::shared_ptr<MessageDescriptor> const &candidate)
                 {
-                    if (!candidate)
+                    if (candidate == nullptr)
                     {
                         checked_front = true;
                         return;
                     }
 
-                    if (!is_reliable_stream_chunk(*candidate, *session))
+                    if (!is_reliable_stream_chunk(*(candidate.get()), *session))
                     {
                         if (!control_channel_stalled)
                         {
@@ -97,7 +97,7 @@ namespace sss::communication
 
                     checked_front = true;
 
-                    std::size_t const lane_index = session->resolve_lane_index(*candidate);
+                    std::size_t const lane_index = session->resolve_lane_index(*(candidate.get()));
                     if (std::find(stalled_lanes.begin(), stalled_lanes.end(), lane_index) != stalled_lanes.end())
                         return;
 
@@ -158,7 +158,7 @@ namespace sss::communication
 
             use_triggered_lane_first = false;
 
-            if (!selected_chunk)
+            if (selected_chunk == nullptr)
                 break;
 
             std::size_t const maximum_batch_count = ((selected_chunk->reliability_mode() == ReliabilityMode::UNRELIABLE) ? UNRELIABLE_BATCH_CHUNK_LIMIT : RELIABLE_BATCH_CHUNK_LIMIT);
@@ -236,8 +236,7 @@ namespace sss::communication
                 else
                 {
                     this->m_context.reactor().disconnect(session_websocket_instance);
-                    if (this->m_connection_host != nullptr)
-                        this->m_connection_host->on_transport_connection_closed(session_websocket_instance);
+                    this->m_connection_host.on_transport_connection_closed(session_websocket_instance);
                     session = nullptr;
                 }
                 break;

@@ -31,6 +31,16 @@ namespace sss::communication
         std::vector<PeerEndpoint> m_known_peers;
 
         /**
+         * @brief Whether incoming peers not listed in known_peers are permitted to connect.
+         */
+        bool m_allow_unknown_peers;
+
+        /**
+         * @brief Default directional subject limits applied to accepted unknown peers.
+         */
+        PeerLimit m_unknown_peer_limit;
+
+        /**
          * @brief The static memory arena capacity in bytes.
          */
         uint64_t m_arena_size_bytes;
@@ -259,6 +269,18 @@ namespace sss::communication
          * @returns Vector of known peer network endpoints.
          */
         [[nodiscard]] std::vector<PeerEndpoint> const &known_peers() const noexcept;
+
+        /**
+         * @brief Check whether incoming peers not matching known_peers are permitted to connect.
+         * @returns True if unknown peers are permitted, false otherwise.
+         */
+        [[nodiscard]] bool allow_unknown_peers() const noexcept;
+
+        /**
+         * @brief Get the directional subject limits applied to accepted unknown peers.
+         * @returns Constant reference to unknown peer directional subject limits.
+         */
+        [[nodiscard]] PeerLimit const &unknown_peer_limit() const noexcept;
 
         /**
          * @brief Get the memory arena capacity in bytes.

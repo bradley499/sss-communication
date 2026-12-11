@@ -143,7 +143,7 @@ namespace sss::communication
          * @param inbound_receiver Observer receiving locally delivered shared memory messages.
          * @param connection_host Host notified when protocol violations require transport teardown.
          */
-        explicit MeshRouter(TransportServices &context, PeerTable &session_store, ActiveSequenceStore &active_sequences, PeerTransmitter &transmitter, InboundMessageReceiver *const inbound_receiver, MeshConnectionHost *const connection_host);
+        explicit MeshRouter(TransportServices &context, PeerTable &session_store, ActiveSequenceStore &active_sequences, PeerTransmitter &transmitter, InboundMessageReceiver *const inbound_receiver, MeshConnectionHost &connection_host);
 
         /**
          * @brief Default destructor.
@@ -332,7 +332,7 @@ namespace sss::communication
         /**
          * @brief Host notified when oversized frame violations close a socket.
          */
-        MeshConnectionHost *m_connection_host;
+        MeshConnectionHost &m_connection_host;
 
         /**
          * @brief Deferred reliable relays awaiting downstream queue or shared memory arena capacity.

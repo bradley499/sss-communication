@@ -190,8 +190,8 @@ namespace sss::communication::core::wire_codec
             payload_slice.length = payload_length;
 
             subject_slice.present = subject.has_value();
-            subject_slice.pointer = ((subject.has_value() && !subject->empty()) ? reinterpret_cast<uint8_t const *>(subject->data()) : nullptr);
-            subject_slice.length = (subject.has_value() ? subject->size() : 0U);
+            subject_slice.pointer = ((subject.has_value() && !subject.value().empty()) ? reinterpret_cast<uint8_t const *>(subject.value().data()) : nullptr);
+            subject_slice.length = (subject.has_value() ? subject.value().size() : 0U);
 
             sss_communication_proto_MeshFrame frame = sss_communication_proto_MeshFrame_init_zero;
             frame.mode = to_nanopb_reliability_mode(reliability_mode);
@@ -330,7 +330,7 @@ namespace sss::communication::core::wire_codec
         if (reliability_mode == ReliabilityMode::UNRELIABLE)
         {
             std::size_t const slot_wire_budget = ((slot_size_bytes > wire_headroom_bytes) ? (slot_size_bytes - wire_headroom_bytes) : 0U);
-            std::size_t const effective_datagram_budget = std::min(TARGET_DATAGRAM_MAXIMUM_TRANSMISSION_UNIT, slot_wire_budget);
+            std::size_t const effective_datagram_budget = std::min(SAFE_INITIAL_DATAGRAM_WIRE_BUDGET_BYTES, slot_wire_budget);
             if (effective_datagram_budget > PROTOBUF_BASE_OVERHEAD)
                 return (effective_datagram_budget - PROTOBUF_BASE_OVERHEAD);
             return 1U;
@@ -351,7 +351,7 @@ namespace sss::communication::core::wire_codec
         if (reliability_mode == ReliabilityMode::UNRELIABLE)
         {
             std::size_t const slot_wire_budget = ((slot_size_bytes > wire_headroom_bytes) ? (slot_size_bytes - wire_headroom_bytes) : 0U);
-            std::size_t const effective_datagram_budget = std::min(TARGET_DATAGRAM_MAXIMUM_TRANSMISSION_UNIT, slot_wire_budget);
+            std::size_t const effective_datagram_budget = std::min(SAFE_INITIAL_DATAGRAM_WIRE_BUDGET_BYTES, slot_wire_budget);
             std::size_t const initial_chunk_metadata = (PROTOBUF_BASE_OVERHEAD + subject.size());
             if (effective_datagram_budget > initial_chunk_metadata)
                 return (effective_datagram_budget - initial_chunk_metadata);

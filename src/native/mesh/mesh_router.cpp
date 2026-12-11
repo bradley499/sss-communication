@@ -37,7 +37,7 @@ namespace sss::communication
         }
     } // namespace
 
-    MeshRouter::MeshRouter(TransportServices &context, PeerTable &session_store, ActiveSequenceStore &active_sequences, PeerTransmitter &transmitter, InboundMessageReceiver *const inbound_receiver, MeshConnectionHost *const connection_host)
+    MeshRouter::MeshRouter(TransportServices &context, PeerTable &session_store, ActiveSequenceStore &active_sequences, PeerTransmitter &transmitter, InboundMessageReceiver *const inbound_receiver, MeshConnectionHost &connection_host)
         : m_context(context),
           m_session_store(session_store),
           m_active_sequences(active_sequences),
@@ -120,9 +120,9 @@ namespace sss::communication
             return false;
 
         std::optional<core::OutboundChunkPlan> const outbound_plan = this->m_context.mesh_core().core().calculate_outbound_plan(subject, payload_size, reliability_mode);
-        if (!outbound_plan.has_value() || (outbound_plan->total_chunks == 0) || (outbound_plan->total_chunks > core::MESH_CORE_MAXIMUM_CHUNKS_PER_SEQUENCE))
+        if (!outbound_plan.has_value() || (outbound_plan.value().total_chunks == 0) || (outbound_plan.value().total_chunks > core::MESH_CORE_MAXIMUM_CHUNKS_PER_SEQUENCE))
             return false;
-        uint32_t const webtransport_effective_chunks = outbound_plan->total_chunks;
+        uint32_t const webtransport_effective_chunks = outbound_plan.value().total_chunks;
 
         bool has_local_shared_memory_peers = false;
         bool has_remote_peers = false;
@@ -133,14 +133,14 @@ namespace sss::communication
 
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_session_store.sessions())
         {
-            if (!peer_session || !peer_session->is_handshake_completed())
+            if ((peer_session == nullptr) || !peer_session->is_handshake_completed())
                 continue;
 
             if ((peer_session->remote_identifier() == this->m_context.node_identifier_bytes()) || !peer_session->limit().outgoing.is_allowed(subject))
                 continue;
 
             std::size_t const pending_count = peer_session->pending_count();
-            std::size_t const effective_maximum = MeshRouter::effective_peer_queue_limit(*peer_session, this->m_context.configuration());
+            std::size_t const effective_maximum = MeshRouter::effective_peer_queue_limit(*(peer_session.get()), this->m_context.configuration());
 
             if (can_support_shared_memory && peer_session->is_local_shared_memory())
             {
@@ -294,8 +294,8 @@ namespace sss::communication
         this->m_routing_decision_scratch.target_remote_endpoints.clear();
 
         for (std::unique_ptr<PeerSession> const &peer_session : this->m_session_store.sessions())
-            if (peer_session)
-                MeshRouter::evaluate_peer_routing(*peer_session, ingress_endpoint, source_identifier, effective_subject, this->m_routing_decision_scratch);
+            if (peer_session != nullptr)
+                MeshRouter::evaluate_peer_routing(*(peer_session.get()), ingress_endpoint, source_identifier, effective_subject, this->m_routing_decision_scratch);
 
         return this->m_routing_decision_scratch;
     }
@@ -343,11 +343,9 @@ namespace sss::communication
             if ((stream_websocket_instance != core::TransportHandle::INVALID) && (stream_websocket_instance != websocket_instance))
             {
                 this->m_context.reactor().disconnect(stream_websocket_instance);
-                if (this->m_connection_host != nullptr)
-                    this->m_connection_host->on_transport_connection_closed(stream_websocket_instance);
+                this->m_connection_host.on_transport_connection_closed(stream_websocket_instance);
             }
-            if (this->m_connection_host != nullptr)
-                this->m_connection_host->on_transport_connection_closed(websocket_instance);
+            this->m_connection_host.on_transport_connection_closed(websocket_instance);
             return false;
         }
 
@@ -392,7 +390,7 @@ namespace sss::communication
             bool const filter_by_endpoint_targets = !relay_decision.target_remote_endpoints.empty();
             for (std::unique_ptr<PeerSession> const &target_session : this->m_session_store.sessions())
             {
-                if (!target_session)
+                if (target_session == nullptr)
                     continue;
 
                 core::TransportHandle const target_websocket_instance = target_session->transport_handle();
@@ -409,7 +407,7 @@ namespace sss::communication
                     continue;
                 }
 
-                std::size_t const effective_maximum = MeshRouter::effective_peer_queue_limit(*target_session, this->m_context.configuration());
+                std::size_t const effective_maximum = MeshRouter::effective_peer_queue_limit(*(target_session.get()), this->m_context.configuration());
                 if ((target_session->pending_count() >= effective_maximum) || (remote_wire_chunks.size() > (effective_maximum - target_session->pending_count())))
                 {
                     if (chunk_mode == ReliabilityMode::RELIABLE)
@@ -434,7 +432,7 @@ namespace sss::communication
             for (core::TransportHandle const ready_target : ready_peers)
             {
                 PeerSession *const ready_session = this->m_session_store.find(ready_target);
-                if (!ready_session || !ready_session->is_handshake_completed())
+                if ((ready_session == nullptr) || !ready_session->is_handshake_completed())
                     continue;
 
                 if (ready_session->enqueue_sequence_atomic(remote_wire_chunks, drop_stagnant, stagnation_timeout, current_time))
@@ -544,7 +542,7 @@ namespace sss::communication
         for (core::EndpointIdentifier const target_endpoint : relay_decision.target_remote_endpoints)
         {
             PeerSession *const target_session = this->m_session_store.find(target_endpoint);
-            if (!target_session || !target_session->is_handshake_completed())
+            if ((target_session == nullptr) || !target_session->is_handshake_completed())
                 continue;
 
             core::TransportHandle const target_websocket_instance = target_session->transport_handle();
@@ -680,7 +678,7 @@ namespace sss::communication
                 for (auto peer_iterator = relay_iterator->pending_peers.begin(); peer_iterator != relay_iterator->pending_peers.end();)
                 {
                     PeerSession *const peer_session = this->m_session_store.find(*peer_iterator);
-                    if (!peer_session || !peer_session->is_handshake_completed())
+                    if ((peer_session == nullptr) || !peer_session->is_handshake_completed())
                     {
                         peer_iterator = relay_iterator->pending_peers.erase(peer_iterator);
                         continue;
@@ -697,7 +695,7 @@ namespace sss::communication
                     missing_chunks.reserve(relay_iterator->chunk_descriptors.size());
                     for (std::shared_ptr<MessageDescriptor> const &chunk : relay_iterator->chunk_descriptors)
                     {
-                        if (!chunk || peer_session->is_local_shared_memory())
+                        if ((chunk == nullptr) || peer_session->is_local_shared_memory())
                             continue;
                         if (!peer_session->contains_chunk(chunk))
                             missing_chunks.push_back(chunk);

@@ -1,8 +1,9 @@
 build-essential
 cmake
-git
-nanopb
-libnanopb-dev
-libyaml-cpp-dev
 dpkg-dev
+git
 libgtest-dev
+libnanopb-dev
+libpcre2-dev
+libyaml-cpp-dev
+nanopb

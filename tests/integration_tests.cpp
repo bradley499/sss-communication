@@ -2071,3 +2071,226 @@ TEST(IntegrationSuite, PersistentReliableStreamSustainedMultiMegabyteBurst)
     EXPECT_EQ(sender_session->reliable_stream_lane(0).stream_handle, persistent_stream_handle);
     EXPECT_EQ(sender_session->active_stream_handles().size(), 1u);
 }
+
+/**
+ * @brief Verify end-to-end unknown_peers rejection when disallowed and directional subject limit enforcement when allowed.
+ */
+TEST(IntegrationSuite, UnknownPeersPolicyRejectAndLimitEnforcement)
+{
+    // Part 1: Reject unknown inbound peers while accepting configured known peers.
+    std::filesystem::path const deny_config = create_node_config("it_unknown_deny_node1", 34541, {"127.0.0.1:34542"});
+    {
+        std::ofstream append_stream(deny_config, std::ios::app);
+        append_stream << "unknown_peers:\n"
+                      << "  allowed: false\n";
+    }
+    auto const known_config = create_node_config("it_unknown_known_node2", 34542, {"127.0.0.1:34541"});
+    auto const stranger_config = create_node_config("it_unknown_stranger_node3", 34543, {"127.0.0.1:34541"});
+
+    CommunicationManager node1(deny_config);
+    CommunicationManager node2(known_config);
+    CommunicationManager node3(stranger_config);
+
+    std::vector<CommunicationManager *> reject_nodes = {&node1, &node2, &node3};
+    auto const reject_deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(1500));
+    bool known_connected = false;
+    while (std::chrono::steady_clock::now() < reject_deadline)
+    {
+        step_nodes(reject_nodes, 1, 1);
+        if ((CommunicationTestAccess::connected_peers_count(node1) == 1u) && (CommunicationTestAccess::connected_peers_count(node2) == 1u))
+            known_connected = true;
+        if (known_connected && (CommunicationTestAccess::connected_peers_count(node3) == 0u) && ((std::chrono::steady_clock::now() + std::chrono::milliseconds(900)) < reject_deadline))
+            break;
+    }
+
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node1), 1u);
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node2), 1u);
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node3), 0u);
+
+    std::vector<uint8_t> const known_payload = {0x42U, 0x43U};
+    EXPECT_TRUE(node2.broadcast("known/greeting", known_payload, ReliabilityMode::RELIABLE));
+    std::optional<Message> received_from_known;
+    for (std::size_t iteration_index = 0; iteration_index < 100; ++iteration_index)
+    {
+        step_nodes(reject_nodes, 1, 1);
+        received_from_known = node1.pop_message();
+        if (received_from_known.has_value())
+            break;
+    }
+    ASSERT_TRUE(received_from_known.has_value());
+    EXPECT_EQ(received_from_known->subject, "known/greeting");
+    EXPECT_EQ(CommunicationTestAccess::connected_peers_count(node3), 0u);
+    EXPECT_FALSE(node3.broadcast("stranger/blocked", known_payload, ReliabilityMode::RELIABLE));
+
+    // Part 2: Accept unknown inbound peers when allowed and enforce directional unknown_peers.limit rules.
+    std::filesystem::path const limit_config = create_node_config("it_unknown_limit_node4", 34544, {});
+    {
+        std::ofstream append_stream(limit_config, std::ios::app);
+        append_stream << "unknown_peers:\n"
+                      << "  allowed: true\n"
+                      << "  limit:\n"
+                      << "    incoming:\n"
+                      << "      allow:\n"
+                      << "        - \"unknown/in\"\n"
+                      << "    outgoing:\n"
+                      << "      allow:\n"
+                      << "        - \"unknown/out\"\n";
+    }
+    auto const dialer_config = create_node_config("it_unknown_dialer_node5", 34545, {"127.0.0.1:34544"});
+
+    CommunicationManager node4(limit_config);
+    CommunicationManager node5(dialer_config);
+
+    std::vector<CommunicationManager *> limit_nodes = {&node4, &node5};
+    ASSERT_TRUE(wait_for_connections(limit_nodes, 1, std::chrono::milliseconds(2000)));
+
+    EXPECT_TRUE(node5.broadcast("blocked/in", known_payload, ReliabilityMode::RELIABLE));
+    EXPECT_TRUE(node5.broadcast("unknown/in", known_payload, ReliabilityMode::RELIABLE));
+    EXPECT_FALSE(node4.broadcast("blocked/out", known_payload, ReliabilityMode::RELIABLE));
+    EXPECT_TRUE(node4.broadcast("unknown/out", known_payload, ReliabilityMode::RELIABLE));
+
+    std::optional<Message> received_node4;
+    std::optional<Message> received_node5;
+    for (std::size_t iteration_index = 0; iteration_index < 100; ++iteration_index)
+    {
+        step_nodes(limit_nodes, 1, 1);
+        if (!received_node4.has_value())
+            received_node4 = node4.pop_message();
+        if (!received_node5.has_value())
+            received_node5 = node5.pop_message();
+        if (received_node4.has_value() && received_node5.has_value())
+            break;
+    }
+
+    ASSERT_TRUE(received_node4.has_value());
+    EXPECT_EQ(received_node4->subject, "unknown/in");
+    ASSERT_TRUE(received_node5.has_value());
+    EXPECT_EQ(received_node5->subject, "unknown/out");
+
+    step_nodes(limit_nodes, 15, 1);
+    EXPECT_FALSE(node4.pop_message().has_value());
+    EXPECT_FALSE(node5.pop_message().has_value());
+}
+
+/**
+ * @brief Verify end-to-end regex and literal subject filtering across incoming, passing, and outgoing mesh paths.
+ */
+TEST(IntegrationSuite, SubjectFilterRegexEnforcementAcrossMesh)
+{
+    std::filesystem::path const hub_configuration_path = (std::filesystem::temp_directory_path() / "sss_test_it_regex_hub.yaml");
+    {
+        std::ofstream configuration_stream(hub_configuration_path, std::ios::trunc);
+        configuration_stream << "communication:\n"
+                             << "  listen_port: 34546\n"
+                             << "  listen_address: \"127.0.0.1\"\n"
+                             << "  prefer_shared_memory: false\n"
+                             << "  known_peers:\n"
+                             << "    - hostname: \"127.0.0.1\"\n"
+                             << "      port: 34547\n"
+                             << "      limit:\n"
+                             << "        incoming:\n"
+                             << "          allow:\n"
+                             << "            - regex: \"^sensor/[0-9]+$\"\n"
+                             << "        passing:\n"
+                             << "          strict: true\n"
+                             << "          disallow:\n"
+                             << "            - regex: \"^internal/secret.*$\"\n"
+                             << "        outgoing:\n"
+                             << "          allow:\n"
+                             << "            - regex: \"^cmd/(start|stop)$\"\n"
+                             << "            - \"ping.exact\"\n"
+                             << "  unknown_peers:\n"
+                             << "    allowed: true\n"
+                             << "    limit:\n"
+                             << "      incoming:\n"
+                             << "        allow:\n"
+                             << "          - regex: \"^public/.*$\"\n"
+                             << "          - regex: \"^internal/secret.*$\"\n"
+                             << "      passing:\n"
+                             << "        strict: true\n"
+                             << "        allow:\n"
+                             << "          - regex: \"^sensor/.*$\"\n"
+                             << "      outgoing:\n"
+                             << "        allow:\n"
+                             << "          - regex: \"^broadcast/(?i)alert$\"\n";
+    }
+    auto const known_configuration_path = create_node_config("it_regex_known_node2", 34547, {"127.0.0.1:34546"});
+    auto const unknown_configuration_path = create_node_config("it_regex_unknown_node3", 34548, {"127.0.0.1:34546"});
+
+    CommunicationManager node1(hub_configuration_path);
+    CommunicationManager node2(known_configuration_path);
+    CommunicationManager node3(unknown_configuration_path);
+
+    std::vector<CommunicationManager *> all_nodes = {&node1, &node2, &node3};
+    auto const deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(3000));
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        step_nodes(all_nodes, 1, 1);
+        if (((CommunicationTestAccess::connected_peers_count(node1) == 2U) && (CommunicationTestAccess::connected_peers_count(node2) == 1U)) && (CommunicationTestAccess::connected_peers_count(node3) == 1U))
+            break;
+    }
+
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node1), 2U);
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node2), 1U);
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(node3), 1U);
+
+    std::vector<uint8_t> const payload = {0x11U, 0x22U};
+
+    // Outgoing regex + literal exactness on node1.
+    EXPECT_FALSE(node1.broadcast("cmd/pause", payload, ReliabilityMode::RELIABLE));
+    EXPECT_FALSE(node1.broadcast("pingXexact", payload, ReliabilityMode::RELIABLE));
+    EXPECT_TRUE(node1.broadcast("cmd/start", payload, ReliabilityMode::RELIABLE));
+    EXPECT_TRUE(node1.broadcast("ping.exact", payload, ReliabilityMode::RELIABLE));
+    EXPECT_TRUE(node1.broadcast("broadcast/ALERT", payload, ReliabilityMode::RELIABLE));
+
+    // Incoming + passing regex filters from known peer (node2) and unknown peer (node3).
+    EXPECT_TRUE(node2.broadcast("sensor/alpha", payload, ReliabilityMode::RELIABLE));
+    EXPECT_TRUE(node2.broadcast("sensor/42", payload, ReliabilityMode::RELIABLE));
+    EXPECT_TRUE(node3.broadcast("blocked/by/unknown", payload, ReliabilityMode::RELIABLE));
+    EXPECT_TRUE(node3.broadcast("internal/secret/key", payload, ReliabilityMode::RELIABLE));
+    EXPECT_TRUE(node3.broadcast("public/note", payload, ReliabilityMode::RELIABLE));
+
+    std::vector<std::string> node1_subjects;
+    std::vector<std::string> node2_subjects;
+    std::vector<std::string> node3_subjects;
+
+    auto const drain_deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(1500));
+    while (std::chrono::steady_clock::now() < drain_deadline)
+    {
+        step_nodes(all_nodes, 1, 1);
+        for (std::optional<Message> message = node1.pop_message(); message.has_value(); message = node1.pop_message())
+            node1_subjects.push_back(message.value().subject);
+        for (std::optional<Message> message = node2.pop_message(); message.has_value(); message = node2.pop_message())
+            node2_subjects.push_back(message.value().subject);
+        for (std::optional<Message> message = node3.pop_message(); message.has_value(); message = node3.pop_message())
+            node3_subjects.push_back(message.value().subject);
+
+        if (((node1_subjects.size() >= 3U) && (node2_subjects.size() >= 3U)) && (node3_subjects.size() >= 2U))
+            break;
+    }
+
+    step_nodes(all_nodes, 15, 1);
+    for (std::optional<Message> message = node1.pop_message(); message.has_value(); message = node1.pop_message())
+        node1_subjects.push_back(message.value().subject);
+    for (std::optional<Message> message = node2.pop_message(); message.has_value(); message = node2.pop_message())
+        node2_subjects.push_back(message.value().subject);
+    for (std::optional<Message> message = node3.pop_message(); message.has_value(); message = node3.pop_message())
+        node3_subjects.push_back(message.value().subject);
+
+    EXPECT_EQ(node1_subjects.size(), 3U);
+    EXPECT_NE(std::find(node1_subjects.begin(), node1_subjects.end(), "sensor/42"), node1_subjects.end());
+    EXPECT_NE(std::find(node1_subjects.begin(), node1_subjects.end(), "internal/secret/key"), node1_subjects.end());
+    EXPECT_NE(std::find(node1_subjects.begin(), node1_subjects.end(), "public/note"), node1_subjects.end());
+
+    EXPECT_EQ(node2_subjects.size(), 3U);
+    EXPECT_NE(std::find(node2_subjects.begin(), node2_subjects.end(), "cmd/start"), node2_subjects.end());
+    EXPECT_NE(std::find(node2_subjects.begin(), node2_subjects.end(), "ping.exact"), node2_subjects.end());
+    EXPECT_NE(std::find(node2_subjects.begin(), node2_subjects.end(), "public/note"), node2_subjects.end());
+
+    EXPECT_EQ(node3_subjects.size(), 2U);
+    EXPECT_NE(std::find(node3_subjects.begin(), node3_subjects.end(), "broadcast/ALERT"), node3_subjects.end());
+    EXPECT_NE(std::find(node3_subjects.begin(), node3_subjects.end(), "sensor/42"), node3_subjects.end());
+
+    std::error_code remove_error;
+    std::filesystem::remove(hub_configuration_path, remove_error);
+}

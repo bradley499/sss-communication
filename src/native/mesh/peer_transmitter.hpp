@@ -60,7 +60,7 @@ namespace sss::communication
          * @param session_store Non-owning peer session table.
          * @param connection_host Host notified when transport write errors require socket teardown.
          */
-        explicit PeerTransmitter(TransportServices &context, PeerTable &session_store, MeshConnectionHost *const connection_host);
+        explicit PeerTransmitter(TransportServices &context, PeerTable &session_store, MeshConnectionHost &connection_host);
 
         /**
          * @brief Default destructor.
@@ -162,7 +162,7 @@ namespace sss::communication
         /**
          * @brief Host notified when unrecoverable transport write errors close a socket.
          */
-        MeshConnectionHost *m_connection_host;
+        MeshConnectionHost &m_connection_host;
 
         /**
          * @brief Deferred shared memory acknowledgments awaiting signal channel retry.

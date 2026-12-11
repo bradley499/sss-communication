@@ -26,6 +26,7 @@ The configuration file expects a YAML document with the following properties:
 |`deduplication_cache_size`|`number`|`10000`|*Optional* - Maximum number of recent message sequence entries retained in the deduplication cache.|
 |`reliable_stream_pool_size`|`number`|`4`|*Optional* - Number of persistent unidirectional reliable WebTransport streams maintained per connected peer (valid range: `1` to `64`). Messages route by subject hash to provide strict per-subject FIFO ordering without cross-subject head-of-line blocking.|
 |`known_peers`|Sequence of mappings (`hostname`, `port`, optional `limit`) or sequence of scalar strings (`"hostname:port"`)|`[]`|*Optional* - Initial peer network endpoints and directional subject limits.|
+|`unknown_peers`|Mapping (`allowed` boolean, optional `limit`)|`{ allowed: true }` (permissive)|*Optional* - Connection policy and fallback directional subject limits applied to incoming peers not listed in `known_peers`.|
 |`arena_size_bytes`|`number`|`67108864` (64 MB)|*Optional* - The static memory arena capacity in bytes.|
 |`buffer_size_bytes`|`number`|`65536` (64 KB)|*Optional* - The fixed memory slot size in bytes.|
 |`maximum_heap_overflow_bytes`|`number`|`134217728` (128 MB)|*Optional* - Maximum allowable dynamic heap fallback memory during traffic bursts. Setting `0` disables runtime heap fallback and enforces startup-only fixed-budget preallocation.|
@@ -72,6 +73,7 @@ communication:
         incoming:
           allow:
             - "sensor/telemetry"
+            - regex: "^diagnostics/node-[0-9]+$"
         passing:
           strict: true
           disallow:
@@ -81,6 +83,19 @@ communication:
             - "control/commands"
     - hostname: "192.168.1.11"
       port: 4433
+  unknown_peers:
+    allowed: true
+    limit:
+      incoming:
+        disallow:
+          - "admin/commands"
+      passing:
+        strict: true
+        disallow:
+          - "internal/diagnostics"
+      outgoing:
+        allow:
+          - "public/telemetry"
   arena_size_bytes: 67108864
   buffer_size_bytes: 65536
   maximum_heap_overflow_bytes: 134217728
@@ -115,7 +130,7 @@ communication:
 ```
 
 ### Directional Subject Filtering (`limit`)
-Each configured peer in `known_peers` can specify an optional `limit` map. This enables granular access control and topic isolation across three independent traffic directions:
+Each configured peer in `known_peers` - as well as the `unknown_peers` fallback policy - can specify an optional `limit` map. If an incoming peer matches a `known_peers` entry, that entry's `limit` applies; otherwise, `unknown_peers.allowed` governs whether the connection is accepted, and `unknown_peers.limit` applies when accepted. This enables granular access control and topic isolation across three independent traffic directions:
 
 | Direction | Traffic Flow | Enforcement Point | Behavior When Rejected |
 | :--- | :--- | :--- | :--- |
@@ -125,8 +140,15 @@ Each configured peer in `known_peers` can specify an optional `limit` map. This 
 
 #### Filtering Semantics: `allow` vs. `disallow`
 Each directional block (`incoming`, `passing`, `outgoing`) accepts either an `allow` list or a `disallow` list:
-* **Whitelisting (`allow`)**: Only subjects matching an entry in `allow` (exact string equality) are accepted. All other subjects are rejected.
-* **Blacklisting (`disallow`)**: All subjects are accepted except the subjects matching an entry in `disallow` (exact string equality).
+* **Exact Literals vs. Regular Expressions**:
+  * Plain string items (e.g., `"sensor/telemetry"`, `"/literal/with/slashes/"`) are always exact full-string literals with regex metacharacters treated literally and zero escaping needed.
+  * Exact literals are sorted and deduplicated into a zero-allocation binary search table evaluated before any regex matching, bypassing PCRE2 completely when a filter contains only literal strings.
+  * Mapping items (`- regex: "^telemetry/.*$"`) are compiled as full-subject UTF-8 PCRE2 regular expressions (`PCRE2_DOTALL | PCRE2_UTF | PCRE2_MATCH_INVALID_UTF | PCRE2_DUPNAMES`, supporting Unicode/emoji code points, inline modifiers such as `(?i)` and `(?x)`, and branch-reset capture groups across rules).
+  * Multiple regular expression entries in an `allow` or `disallow` list are joined into a single branch-reset anchored PCRE2 pattern and JIT-compiled once at startup for single-pass evaluation.
+* **Bounded Execution & Fail-Closed Guard**: Regex evaluations run with strict backtracking step and depth limits (`10,000` match steps, depth `1,000`). If a pattern exceeds runtime limits or encounters an internal PCRE2 error, evaluation fails closed (`false`) in both `allow` and `disallow` modes.
+* **Whitelisting (`allow`)**: Only subjects matching an entry in `allow` are accepted. All other subjects are rejected.
+* **Blacklisting (`disallow`)**: All subjects are accepted except subjects matching an entry in `disallow`.
+* **Startup Validation**: Empty literal or regex patterns, invalid PCRE2 syntax, and malformed rule mappings throw `std::invalid_argument` during startup.
 * **Empty Subjects**: Messages with an empty subject are rejected unconditionally on outbound broadcast, wire ingress, and shared memory ingress paths.
 * **Mutual Exclusivity**: You cannot define both `allow` and `disallow` within the same directional block. The parser throws an exception during startup if both lists contain entries.
 * **Permissive Default**: If a directional block is omitted, or contains an empty list, all subjects are permitted across that direction.

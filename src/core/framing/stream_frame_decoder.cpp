@@ -156,7 +156,7 @@ namespace sss::communication::core
         if (payload_length == 0)
             return true;
 
-        if (!frame_handler)
+        if (frame_handler == nullptr)
             return false;
 
         // Stateless datagrams decode complete frames directly from inbound_data without retaining trailing partial bytes.
@@ -166,7 +166,7 @@ namespace sss::communication::core
             SpanDecodeStatus const status = decode_contiguous_span(inbound_data, payload_length, maximum_allowed_frame_bytes, frame_handler, consumed_offset);
             if (status == SpanDecodeStatus::PROTOCOL_VIOLATION)
             {
-                if (violation_handler)
+                if (violation_handler != nullptr)
                     violation_handler();
                 return false;
             }
@@ -184,7 +184,7 @@ namespace sss::communication::core
             if (status != SpanDecodeStatus::OK)
             {
                 this->erase_stream_buffer(stream_handle);
-                if ((status == SpanDecodeStatus::PROTOCOL_VIOLATION) && violation_handler)
+                if ((status == SpanDecodeStatus::PROTOCOL_VIOLATION) && (violation_handler != nullptr))
                     violation_handler();
                 return false;
             }
@@ -196,7 +196,7 @@ namespace sss::communication::core
                 if (tail_bytes > (maximum_allowed_frame_bytes + DEFAULT_SAFETY_MARGIN_BYTES))
                 {
                     this->erase_stream_buffer(stream_handle);
-                    if (violation_handler)
+                    if (violation_handler != nullptr)
                         violation_handler();
                     return false;
                 }
@@ -205,7 +205,7 @@ namespace sss::communication::core
                 if ((target_buffer == nullptr) || !target_buffer->append((inbound_data + stream_offset), tail_bytes, (maximum_allowed_frame_bytes + DEFAULT_SAFETY_MARGIN_BYTES)))
                 {
                     this->erase_stream_buffer(stream_handle);
-                    if (violation_handler)
+                    if (violation_handler != nullptr)
                         violation_handler();
                     return false;
                 }
@@ -229,7 +229,7 @@ namespace sss::communication::core
         if ((payload_length > maximum_allowed_stream_buffer_size) || (active_buffer.size() > (maximum_allowed_stream_buffer_size - payload_length)))
         {
             this->recycle_stream_buffer(active_buffer);
-            if (violation_handler)
+            if (violation_handler != nullptr)
                 violation_handler();
             return false;
         }
@@ -237,7 +237,7 @@ namespace sss::communication::core
         if (!active_buffer.append(inbound_data, payload_length, maximum_allowed_stream_buffer_size))
         {
             this->recycle_stream_buffer(active_buffer);
-            if (violation_handler)
+            if (violation_handler != nullptr)
                 violation_handler();
             return false;
         }
@@ -247,7 +247,7 @@ namespace sss::communication::core
         if (status != SpanDecodeStatus::OK)
         {
             this->recycle_stream_buffer(active_buffer);
-            if ((status == SpanDecodeStatus::PROTOCOL_VIOLATION) && violation_handler)
+            if ((status == SpanDecodeStatus::PROTOCOL_VIOLATION) && (violation_handler != nullptr))
                 violation_handler();
             return false;
         }
@@ -282,7 +282,7 @@ namespace sss::communication::core
 
     void StreamFrameDecoder::purge_buffers_matching(std::function<bool(TransportHandle)> const &predicate)
     {
-        if (!predicate)
+        if (predicate == nullptr)
             return;
 
         std::size_t entry_index = 0;

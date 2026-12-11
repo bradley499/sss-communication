@@ -1,20 +1,29 @@
 cmake_minimum_required(VERSION 3.20)
 
+if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the build type." FORCE)
+endif()
+
 set(PROJECT_NAME sss-communication)
 project(${PROJECT_NAME}
         LANGUAGES C CXX
-        VERSION 0.2.1
+        VERSION 0.4.0
         DESCRIPTION "A peer-to-peer mesh networking library for distributed applications using WebTransport")
 
 include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
 set(CORE_LIBRARY_NAME ${PROJECT_NAME}-core_library)
 set(LIBRARY_NAME ${PROJECT_NAME}_library)
 
 option(SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME "Build the native libwebsockets runtime library" ON)
-option(SSS_COMMUNICATION_BUILD_AS_SHARED_LIBRARY "Build as shared library" ON)
+option(SSS_COMMUNICATION_BUILD_AS_SHARED_LIBRARY "Build as shared library" OFF)
 option(SSS_COMMUNICATION_BUILD_AS_STATIC_LIBRARY "Build as static library" OFF)
 option(SSS_COMMUNICATION_BUILD_TESTS "Build test suites" ON)
+
+if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME AND SSS_COMMUNICATION_BUILD_AS_SHARED_LIBRARY AND SSS_COMMUNICATION_BUILD_AS_STATIC_LIBRARY)
+    message(FATAL_ERROR "${PROJECT_NAME}: Enable either SSS_COMMUNICATION_BUILD_AS_SHARED_LIBRARY or SSS_COMMUNICATION_BUILD_AS_STATIC_LIBRARY, not both")
+endif()
 
 set(CMAKE_INSTALL_RPATH "")
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH FALSE)
@@ -26,7 +35,6 @@ if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME)
     # BoringSSL Acquisition via FetchContent
     include(FetchContent)
 
-    set(OPENSSL_NO_ASM ON CACHE BOOL "Disable assembly for hermetic build" FORCE)
     set(BUILD_TESTING OFF CACHE BOOL "Disable BoringSSL tests" FORCE)
     set(BUILD_DETERMINISTIC OFF CACHE BOOL "Disable BoringSSL deterministic" FORCE)
     set(INSTALL_LIB OFF CACHE BOOL "Disable BoringSSL install" FORCE)
@@ -34,7 +42,9 @@ if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME)
     FetchContent_Declare(
         boringssl
         GIT_REPOSITORY https://boringssl.googlesource.com/boringssl
-        GIT_TAG 66da97b9420113c1cab4ca567b4f4d6f2aa2178c
+        GIT_TAG 0.20261208.0
+        GIT_SHALLOW TRUE
+        GIT_PROGRESS TRUE
         EXCLUDE_FROM_ALL
     )
     FetchContent_MakeAvailable(boringssl)
@@ -114,6 +124,7 @@ if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME)
         GIT_TAG v5.0.0
         GIT_SHALLOW TRUE
         EXCLUDE_FROM_ALL
+        GIT_PROGRESS TRUE
     )
     FetchContent_MakeAvailable(libwebsockets)
 endif()
@@ -131,6 +142,16 @@ if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME)
 
     if (NOT TARGET yaml-cpp::yaml-cpp AND TARGET yaml-cpp)
         add_library(yaml-cpp::yaml-cpp ALIAS yaml-cpp)
+    endif()
+
+    find_path(PCRE2_INCLUDE_DIR NAMES pcre2.h REQUIRED)
+    find_library(PCRE2_LIBRARY NAMES pcre2-8 REQUIRED)
+    if (NOT TARGET PCRE2::8)
+        add_library(PCRE2::8 UNKNOWN IMPORTED)
+        set_target_properties(PCRE2::8 PROPERTIES
+            IMPORTED_LOCATION "${PCRE2_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${PCRE2_INCLUDE_DIR}"
+        )
     endif()
 endif()
 
@@ -198,7 +219,12 @@ target_link_libraries(${CORE_LIBRARY_NAME} PRIVATE
 )
 
 target_compile_features(${CORE_LIBRARY_NAME} PUBLIC cxx_std_17)
-target_compile_options(${CORE_LIBRARY_NAME} PRIVATE -Wall -Wextra -Wpedantic -O3)
+target_compile_options(${CORE_LIBRARY_NAME} PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    $<$<COMPILE_LANGUAGE:CXX>:-Werror>
+)
 
 # Top-Level Native Runtime Library (libwebsockets, BoringSSL, YAML & SHM)
 if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME)
@@ -240,9 +266,24 @@ if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME)
     if (SSS_COMMUNICATION_BUILD_AS_SHARED_LIBRARY)
         message("-- ${PROJECT_NAME}: Building ${PROJECT_NAME} as a shared library")
         add_library(${LIBRARY_NAME} SHARED ${NATIVE_SOURCES})
+        target_link_options(${LIBRARY_NAME} PRIVATE "LINKER:--exclude-libs=ALL")
     elseif (SSS_COMMUNICATION_BUILD_AS_STATIC_LIBRARY)
         message("-- ${PROJECT_NAME}: Building ${PROJECT_NAME} as a static library")
         add_library(${LIBRARY_NAME} STATIC ${NATIVE_SOURCES})
+        file(GENERATE
+             OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/merge_static.mri"
+             CONTENT "CREATE $<TARGET_FILE:${LIBRARY_NAME}>.merged\nADDLIB $<TARGET_FILE:${LIBRARY_NAME}>\nADDLIB $<TARGET_FILE:${CORE_LIBRARY_NAME}>\nADDLIB $<TARGET_FILE:nanopb::protobuf-nanopb-static>\nADDLIB $<TARGET_FILE:websockets>\nADDLIB $<TARGET_FILE:ssl>\nADDLIB $<TARGET_FILE:crypto>\nSAVE\nEND\n"
+        )
+        add_custom_command(
+            TARGET ${LIBRARY_NAME}
+            POST_BUILD
+            COMMAND "${CMAKE_AR}" -M < "${CMAKE_CURRENT_BINARY_DIR}/merge_static.mri"
+            COMMAND "${CMAKE_COMMAND}" -E rename "$<TARGET_FILE:${LIBRARY_NAME}>.merged" "$<TARGET_FILE:${LIBRARY_NAME}>"
+            COMMAND "${CMAKE_RANLIB}" "$<TARGET_FILE:${LIBRARY_NAME}>"
+            COMMENT "Bundling static runtime archive into $<TARGET_FILE_NAME:${LIBRARY_NAME}>"
+        )
+    else()
+        message(FATAL_ERROR "${PROJECT_NAME}: Nothing is configured to be built")
     endif()
 
     # Target alias
@@ -251,6 +292,8 @@ if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME)
     set_target_properties(${LIBRARY_NAME} PROPERTIES
                           OUTPUT_NAME ${PROJECT_NAME}
                           EXPORT_NAME communication
+                          VERSION ${PROJECT_VERSION}
+                          SOVERSION ${PROJECT_VERSION_MAJOR}
     )
 
     target_include_directories(${LIBRARY_NAME} PUBLIC
@@ -268,33 +311,44 @@ if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME)
         ${libwebsockets_BINARY_DIR}/include
     )
 
-    target_link_libraries(${LIBRARY_NAME} PUBLIC
-        Threads::Threads
-        rt
-    )
-
     target_link_libraries(${LIBRARY_NAME} PRIVATE
         $<BUILD_INTERFACE:${CORE_LIBRARY_NAME}>
         $<BUILD_INTERFACE:websockets>
         $<BUILD_INTERFACE:ssl>
         $<BUILD_INTERFACE:crypto>
-        $<BUILD_INTERFACE:yaml-cpp::yaml-cpp>
     )
 
-    target_compile_features(${LIBRARY_NAME} PUBLIC cxx_std_17)
-    target_compile_options(${LIBRARY_NAME} PRIVATE -Wall -Wextra -Wpedantic -O3)
-
     if (SSS_COMMUNICATION_BUILD_AS_SHARED_LIBRARY)
-        target_link_options(${LIBRARY_NAME} PRIVATE "LINKER:--exclude-libs=ALL")
+        target_link_libraries(${LIBRARY_NAME} PRIVATE
+            Threads::Threads
+            rt
+            $<BUILD_INTERFACE:yaml-cpp::yaml-cpp>
+            $<BUILD_INTERFACE:PCRE2::8>
+        )
+    else()
+        target_link_libraries(${LIBRARY_NAME} PRIVATE
+            Threads::Threads
+            rt
+            yaml-cpp::yaml-cpp
+            PCRE2::8
+        )
     endif()
+
+    target_compile_features(${LIBRARY_NAME} PUBLIC cxx_std_17)
+    target_compile_options(${LIBRARY_NAME} PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+    )
 
     install(TARGETS ${LIBRARY_NAME}
             EXPORT SSS_COMMUNICATION_TARGETS
             DESTINATION ${CMAKE_INSTALL_LIBDIR}
     )
 
-    install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/
-            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/
+    install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/sss
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
 
     install(EXPORT SSS_COMMUNICATION_TARGETS
@@ -303,28 +357,38 @@ if (SSS_COMMUNICATION_BUILD_NATIVE_RUNTIME)
             DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}
     )
 
-    # CPack Packaging Configuration (Shared Library Only)
-    if (SSS_COMMUNICATION_BUILD_AS_SHARED_LIBRARY)
-        set(CPACK_PACKAGE_NAME "${PROJECT_NAME}")
-        set(CPACK_PACKAGE_VENDOR "SSS")
-        set(CPACK_PACKAGE_CONTACT "Bradley Marshall")
-        set(CPACK_PACKAGE_DESCRIPTION_SUMMARY ${PROJECT_DESCRIPTION})
-        set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
-        set(CPACK_STRIP_FILES TRUE)
-
-        # Tell CPack to ONLY build DEB and disable default archive generators
-        set(CPACK_BINARY_DEB ON CACHE BOOL "" FORCE)
-        set(CPACK_BINARY_STGZ OFF CACHE BOOL "" FORCE)
-        set(CPACK_BINARY_TGZ OFF CACHE BOOL "" FORCE)
-        set(CPACK_BINARY_TZ OFF CACHE BOOL "" FORCE)
-        set(CPACK_GENERATOR "DEB" CACHE STRING "" FORCE)
-
-        # Debian package settings
-        set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
-        set(CPACK_DEBIAN_PACKAGE_SECTION "libs")
-
-        include(CPack)
+    if (SSS_COMMUNICATION_BUILD_AS_STATIC_LIBRARY)
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}Config.cmake"
+             "include(CMakeFindDependencyMacro)\nfind_dependency(Threads)\nfind_dependency(yaml-cpp)\nif (NOT TARGET yaml-cpp::yaml-cpp AND TARGET yaml-cpp)\n    add_library(yaml-cpp::yaml-cpp ALIAS yaml-cpp)\nendif()\nfind_library(PCRE2_LIBRARY NAMES pcre2-8 REQUIRED)\nif (NOT TARGET PCRE2::8)\n    add_library(PCRE2::8 UNKNOWN IMPORTED)\n    set_target_properties(PCRE2::8 PROPERTIES IMPORTED_LOCATION \"\${PCRE2_LIBRARY}\")\nendif()\ninclude(\"\${CMAKE_CURRENT_LIST_DIR}/${PROJECT_NAME}Targets.cmake\")\n")
+    else()
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}Config.cmake"
+             "include(\"\${CMAKE_CURRENT_LIST_DIR}/${PROJECT_NAME}Targets.cmake\")\n")
     endif()
+
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}ConfigVersion.cmake"
+        VERSION "${PROJECT_VERSION}"
+        COMPATIBILITY SameMajorVersion
+    )
+
+    install(FILES
+            "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}Config.cmake"
+            "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}ConfigVersion.cmake"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}"
+    )
+
+    # CPack Packaging Configuration
+    set(CPACK_GENERATOR "DEB")
+    set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+    set(CPACK_DEBIAN_PACKAGE_SECTION "libs")
+    set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+    set(CPACK_STRIP_FILES TRUE)
+    set(CPACK_PACKAGE_NAME "${PROJECT_NAME}")
+    set(CPACK_PACKAGE_VENDOR "SSS")
+    set(CPACK_PACKAGE_CONTACT "Bradley Marshall")
+    set(CPACK_PACKAGE_DESCRIPTION_SUMMARY ${PROJECT_DESCRIPTION})
+    set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+    include(CPack)
 endif()
 
 # Tests

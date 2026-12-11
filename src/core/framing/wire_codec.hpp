@@ -40,6 +40,11 @@ namespace sss::communication::core::wire_codec
     constexpr std::size_t TARGET_DATAGRAM_MAXIMUM_TRANSMISSION_UNIT = (((IPV6_MINIMUM_MAXIMUM_TRANSMISSION_UNIT - IPV6_HEADER_SIZE) - UDP_HEADER_SIZE) - QUIC_TRANSPORT_OVERHEAD);
 
     /**
+     * @brief Safe initial QUIC datagram wire budget in bytes fitting inside libwebsockets initial 1280-byte MTU before PMTUD completes (1160 bytes).
+     */
+    constexpr std::size_t SAFE_INITIAL_DATAGRAM_WIRE_BUDGET_BYTES = 1160U;
+
+    /**
      * @brief Estimated base wire overhead for Protocol Buffers message framing (64 bytes).
      */
     constexpr std::size_t PROTOBUF_BASE_OVERHEAD = 64U;
