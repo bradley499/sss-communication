@@ -196,21 +196,6 @@ namespace sss::communication
         std::string m_tls_private_key_path;
 
         /**
-         * @brief Optional TCP listening port for the plain-HTTP certificate hash endpoint (zero disables).
-         */
-        uint16_t m_certificate_hash_http_port;
-
-        /**
-         * @brief Host IPv4 address for the plain-HTTP certificate hash endpoint.
-         */
-        std::string m_certificate_hash_http_address;
-
-        /**
-         * @brief Allowed CORS origin header value emitted by the certificate hash HTTP endpoint.
-         */
-        std::string m_certificate_hash_http_cors_origin;
-
-        /**
          * @brief Internal constructor for resolved YAML root node.
          * @param node The resolved YAML node.
          * @param is_resolved Tag indicating node resolution has occurred.
@@ -467,23 +452,5 @@ namespace sss::communication
          * @returns Reference to the TLS private key path string.
          */
         [[nodiscard]] std::string const &tls_private_key_path() const noexcept;
-
-        /**
-         * @brief Get the TCP port for the plain-HTTP certificate hash endpoint (zero if disabled).
-         * @returns Certificate hash HTTP endpoint TCP port.
-         */
-        [[nodiscard]] uint16_t certificate_hash_http_port() const noexcept;
-
-        /**
-         * @brief Get the IPv4 bind address for the plain-HTTP certificate hash endpoint.
-         * @returns Reference to the HTTP endpoint bind address string.
-         */
-        [[nodiscard]] std::string const &certificate_hash_http_address() const noexcept;
-
-        /**
-         * @brief Get the configured CORS origin header value for the plain-HTTP certificate hash endpoint.
-         * @returns Reference to the CORS origin string (empty disables CORS headers).
-         */
-        [[nodiscard]] std::string const &certificate_hash_http_cors_origin() const noexcept;
     };
 } // namespace sss::communication

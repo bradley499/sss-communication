@@ -333,6 +333,18 @@ namespace sss::communication
          */
         [[nodiscard]] NodeIdentifier const &node_identifier_bytes() const noexcept;
 
+        /**
+         * @brief Get a thread-safe snapshot of the currently loaded TLS certificate SHA-256 fingerprint and trust mode.
+         * @returns Snapshot containing self-signed status and active SHA-256 certificate fingerprint.
+         */
+        [[nodiscard]] CertificateHashSnapshot certificate_hash() const;
+
+        /**
+         * @brief Serialize the currently loaded TLS certificate SHA-256 fingerprint and trust mode as a JSON object string.
+         * @returns JSON string formatted as {"self_signed":true|false,"hash":"<base64>"|null}.
+         */
+        [[nodiscard]] std::string certificate_hash_json() const;
+
     private:
         /**
          * @brief Get total messages received through shared memory.

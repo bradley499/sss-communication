@@ -7,6 +7,38 @@
 #include <stdexcept>
 #include <thread>
 
+namespace
+{
+    /**
+     * @brief Encode binary bytes into standard RFC 4648 Base64 text.
+     * @param input_bytes Pointer to raw binary input bytes.
+     * @param input_length Number of bytes to encode.
+     * @returns Base64-encoded ASCII string.
+     */
+    [[nodiscard]] std::string encode_base64(uint8_t const *const input_bytes, std::size_t const input_length)
+    {
+        static char const *const base64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string encoded;
+        if ((input_bytes == nullptr) || (input_length == 0U))
+            return encoded;
+
+        encoded.reserve((((input_length + 2U) / 3U) * 4U));
+        for (std::size_t byte_index = 0U; byte_index < input_length; byte_index += 3U)
+        {
+            uint32_t const octet_zero = static_cast<uint32_t>(input_bytes[byte_index]);
+            uint32_t const octet_one = (((byte_index + 1U) < input_length) ? static_cast<uint32_t>(input_bytes[(byte_index + 1U)]) : 0U);
+            uint32_t const octet_two = (((byte_index + 2U) < input_length) ? static_cast<uint32_t>(input_bytes[(byte_index + 2U)]) : 0U);
+            uint32_t const packed_triple = ((octet_zero << 16U) | (octet_one << 8U) | octet_two);
+
+            encoded.push_back(base64_alphabet[((packed_triple >> 18U) & 0x3FU)]);
+            encoded.push_back(base64_alphabet[((packed_triple >> 12U) & 0x3FU)]);
+            encoded.push_back((((byte_index + 1U) < input_length) ? base64_alphabet[((packed_triple >> 6U) & 0x3FU)] : '='));
+            encoded.push_back((((byte_index + 2U) < input_length) ? base64_alphabet[(packed_triple & 0x3FU)] : '='));
+        }
+        return encoded;
+    }
+} // namespace
+
 namespace sss::communication
 {
     CommunicationManager::CommunicationManager(std::filesystem::path const &configuration_file_path)
@@ -66,7 +98,7 @@ namespace sss::communication
                 }
             }
 
-            this->m_reactor.initialize(this->m_configuration.listen_port(), this->m_configuration.buffer_size_bytes(), this->m_configuration.listen_address(), this->m_configuration.certificate_hash_http_port(), this->m_configuration.certificate_hash_http_address(), this->m_configuration.certificate_hash_http_cors_origin());
+            this->m_reactor.initialize(this->m_configuration.listen_port(), this->m_configuration.buffer_size_bytes(), this->m_configuration.listen_address());
 
             if ((this->m_shared_memory_signal_channel != nullptr) && this->m_shared_memory_signal_channel->is_valid())
             {
@@ -598,6 +630,34 @@ namespace sss::communication
     NodeIdentifier const &CommunicationManager::node_identifier_bytes() const noexcept
     {
         return this->m_mesh_core.local_node_identifier();
+    }
+
+    CertificateHashSnapshot CommunicationManager::certificate_hash() const
+    {
+        bool const self_signed = this->m_reactor.tls_credentials().is_self_signed();
+        if (this->m_is_destroying.load(std::memory_order_acquire))
+            return CertificateHashSnapshot{self_signed, std::nullopt};
+
+        return CertificateHashSnapshot{self_signed, this->m_reactor.current_certificate_hash()};
+    }
+
+    std::string CommunicationManager::certificate_hash_json() const
+    {
+        CertificateHashSnapshot const snapshot = this->certificate_hash();
+        std::string json_payload = (snapshot.self_signed ? "{\"self_signed\":true,\"hash\":" : "{\"self_signed\":false,\"hash\":");
+        if (snapshot.hash.has_value())
+        {
+            CertificateHash const &active_hash = snapshot.hash.value();
+            json_payload.push_back('"');
+            json_payload += encode_base64(active_hash.data(), active_hash.size());
+            json_payload.push_back('"');
+        }
+        else
+        {
+            json_payload += "null";
+        }
+        json_payload.push_back('}');
+        return json_payload;
     }
 
     std::chrono::steady_clock::time_point CommunicationManager::now() const noexcept

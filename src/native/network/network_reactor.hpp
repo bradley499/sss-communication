@@ -11,6 +11,8 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -58,17 +60,13 @@ namespace sss::communication
         void set_event_listener(NetworkEventListener *listener) noexcept;
 
         /**
-         * @brief Initialize the network reactor listening on the specified port and optional HTTP certificate-hash endpoint.
+         * @brief Initialize the network reactor listening on the specified port.
          * @param listen_port UDP/QUIC port to bind.
          * @param buffer_size_bytes Internal protocol buffer size in bytes.
          * @param listen_address Host network address or interface to bind for QUIC.
-         * @param certificate_hash_http_port Optional TCP HTTP port serving certificate hashes (zero disables endpoint).
-         * @param certificate_hash_http_address Host IPv4 address for the optional HTTP certificate hash endpoint.
-         * @param certificate_hash_http_cors_origin Allowed CORS origin value for HTTP responses (empty disables CORS headers).
-         * @throws std::invalid_argument If certificate_hash_http_cors_origin contains CR or LF characters.
          * @throws std::runtime_error If context initialization or port binding fails.
          */
-        void initialize(uint16_t const listen_port, std::size_t const buffer_size_bytes, std::string const &listen_address = "0.0.0.0", uint16_t const certificate_hash_http_port = 0U, std::string const &certificate_hash_http_address = "127.0.0.1", std::string const &certificate_hash_http_cors_origin = "*");
+        void initialize(uint16_t const listen_port, std::size_t const buffer_size_bytes, std::string const &listen_address = "0.0.0.0");
 
         /**
          * @brief Destroy active network context and release socket descriptors.
@@ -228,6 +226,18 @@ namespace sss::communication
         [[nodiscard]] TransportLayerSecurityCertificate &tls_credentials() noexcept;
 
         /**
+         * @brief Access constant reference to TLS credentials.
+         * @returns Constant reference to TLS credentials manager.
+         */
+        [[nodiscard]] TransportLayerSecurityCertificate const &tls_credentials() const noexcept;
+
+        /**
+         * @brief Query the SHA-256 fingerprint of the certificate currently loaded into SSL_CTX.
+         * @returns Active SHA-256 fingerprint, or std::nullopt if no certificate is loaded.
+         */
+        [[nodiscard]] std::optional<CertificateSha256Hash> current_certificate_hash() const;
+
+        /**
          * @brief Static callback dispatcher registered with libwebsockets protocol definitions.
          * @param websocket_instance Connection instance pointer.
          * @param callback_reason Reason code for the callback invocation.
@@ -248,28 +258,6 @@ namespace sss::communication
          * @returns 0 on success.
          */
         static int raw_signal_lws_callback(struct lws *websocket_instance, enum lws_callback_reasons callback_reason, void *user_data, void *inbound_buffer, std::size_t const buffer_length);
-
-        /**
-         * @brief Static callback dispatcher for the optional plain-HTTP certificate hash endpoint.
-         * @param websocket_instance HTTP connection instance pointer.
-         * @param callback_reason Reason code for the callback invocation.
-         * @param user_data Per-session CertificateHttpSession state pointer.
-         * @param inbound_buffer Inbound URI or body buffer pointer.
-         * @param buffer_length Byte length of inbound_buffer.
-         * @returns 0 on success, or non-zero to terminate the HTTP transaction/connection.
-         */
-        static int certificate_http_lws_callback(struct lws *websocket_instance, enum lws_callback_reasons callback_reason, void *user_data, void *inbound_buffer, std::size_t const buffer_length);
-
-        /**
-         * @brief Internal member event handler for the plain-HTTP certificate hash endpoint.
-         * @param websocket_instance HTTP connection instance pointer.
-         * @param callback_reason Reason code for the callback invocation.
-         * @param user_data Per-session CertificateHttpSession state pointer.
-         * @param inbound_buffer Inbound URI or body buffer pointer.
-         * @param buffer_length Byte length of inbound_buffer.
-         * @returns 0 on success, or non-zero to terminate the HTTP transaction/connection.
-         */
-        int handle_certificate_http_event(struct lws *websocket_instance, enum lws_callback_reasons callback_reason, void *user_data, void *inbound_buffer, std::size_t const buffer_length);
 
         /**
          * @brief Register an OS file descriptor with the reactor event loop by duplicating and adopting it.
@@ -330,11 +318,6 @@ namespace sss::communication
         struct lws_vhost *m_mesh_vhost;
 
         /**
-         * @brief Pointer to the optional plain-HTTP vhost serving active certificate SHA-256 hashes, or nullptr when disabled.
-         */
-        struct lws_vhost *m_certificate_http_vhost;
-
-        /**
          * @brief Pointer to the OpenSSL server context for certificate management.
          */
         SSL_CTX *m_server_ssl_context;
@@ -380,16 +363,6 @@ namespace sss::communication
         std::vector<std::unique_ptr<std::function<void()>>> m_raw_descriptor_callbacks;
 
         /**
-         * @brief Configured Access-Control-Allow-Origin header value for the HTTP certificate hash endpoint.
-         */
-        std::string m_certificate_hash_http_cors_origin;
-
-        /**
-         * @brief Active HTTP client connections tracked to bound concurrency on the certificate hash endpoint.
-         */
-        std::unordered_set<struct lws *> m_active_certificate_http_connections;
-
-        /**
          * @brief Remaining post-service poll passes to re-arm QUIC writable state for handles with queued wire data.
          */
         std::unordered_map<core::TransportHandle, std::size_t> m_pending_flush_passes;
@@ -398,5 +371,15 @@ namespace sss::communication
          * @brief Live libwebsockets instances scheduled for disconnection whose pending callbacks must be suppressed.
          */
         std::unordered_set<struct lws *> m_disconnecting_instances;
+
+        /**
+         * @brief Mutex protecting concurrent reads and updates of the currently loaded SSL_CTX certificate hash.
+         */
+        mutable std::mutex m_certificate_hash_mutex;
+
+        /**
+         * @brief SHA-256 fingerprint of the leaf certificate currently loaded into SSL_CTX.
+         */
+        std::optional<CertificateSha256Hash> m_current_certificate_hash;
     };
 } // namespace sss::communication

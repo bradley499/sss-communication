@@ -548,21 +548,6 @@ namespace sss::communication
          * @brief Default preallocated capacity for stream frame decoder buffers.
          */
         constexpr uint32_t DEFAULT_STREAM_DECODER_BUFFER_CAPACITY = 64;
-
-        /**
-         * @brief Default TCP port for the opt-in plain-HTTP certificate hash endpoint (zero disables).
-         */
-        constexpr uint16_t DEFAULT_CERTIFICATE_HASH_HTTP_PORT = 0;
-
-        /**
-         * @brief Default host IPv4 bind address for the opt-in plain-HTTP certificate hash endpoint.
-         */
-        constexpr char const *DEFAULT_CERTIFICATE_HASH_HTTP_ADDRESS = "127.0.0.1";
-
-        /**
-         * @brief Default CORS origin header value emitted by the plain-HTTP certificate hash endpoint.
-         */
-        constexpr char const *DEFAULT_CERTIFICATE_HASH_HTTP_CORS_ORIGIN = "*";
     } // namespace
 
     Configuration::Configuration(YAML::Node const &node)
@@ -605,10 +590,7 @@ namespace sss::communication
           m_reassembly_preallocated_chunk_capacity(read_field<uint32_t>(node, "reassembly_preallocated_chunk_capacity", DEFAULT_REASSEMBLY_PREALLOCATED_CHUNK_CAPACITY)),
           m_stream_decoder_buffer_capacity(read_field<uint32_t>(node, "stream_decoder_buffer_capacity", DEFAULT_STREAM_DECODER_BUFFER_CAPACITY)),
           m_tls_certificate_path(read_field<std::string>(node, "tls_certificate_path", std::string{})),
-          m_tls_private_key_path(read_field<std::string>(node, "tls_private_key_path", std::string{})),
-          m_certificate_hash_http_port(read_field<uint16_t>(node, "certificate_hash_http_port", DEFAULT_CERTIFICATE_HASH_HTTP_PORT)),
-          m_certificate_hash_http_address(read_field<std::string>(node, "certificate_hash_http_address", std::string(DEFAULT_CERTIFICATE_HASH_HTTP_ADDRESS))),
-          m_certificate_hash_http_cors_origin(read_field<std::string>(node, "certificate_hash_http_cors_origin", std::string(DEFAULT_CERTIFICATE_HASH_HTTP_CORS_ORIGIN)))
+          m_tls_private_key_path(read_field<std::string>(node, "tls_private_key_path", std::string{}))
     {
         if (this->m_listen_address.empty())
             throw std::invalid_argument("listen_address must not be empty");
@@ -675,16 +657,6 @@ namespace sss::communication
             throw std::invalid_argument("stream_decoder_buffer_capacity must be non-zero");
         if (this->m_tls_certificate_path.empty() != this->m_tls_private_key_path.empty())
             throw std::invalid_argument("Both tls_certificate_path and tls_private_key_path must be specified together");
-        if (this->m_certificate_hash_http_address.empty())
-            throw std::invalid_argument("certificate_hash_http_address must not be empty");
-        if (this->m_certificate_hash_http_address != "0.0.0.0")
-        {
-            struct in_addr certificate_http_address_storage{};
-            if (inet_pton(AF_INET, this->m_certificate_hash_http_address.c_str(), &certificate_http_address_storage) <= 0)
-                throw std::invalid_argument("certificate_hash_http_address must be a valid IPv4 address (e.g. 127.0.0.1 or 0.0.0.0)");
-        }
-        if ((this->m_certificate_hash_http_cors_origin.find('\r') != std::string::npos) || (this->m_certificate_hash_http_cors_origin.find('\n') != std::string::npos))
-            throw std::invalid_argument("certificate_hash_http_cors_origin must not contain CR or LF characters");
     }
 
     Configuration::Configuration(std::filesystem::path const &file_path)
@@ -869,20 +841,5 @@ namespace sss::communication
     std::string const &Configuration::tls_private_key_path() const noexcept
     {
         return this->m_tls_private_key_path;
-    }
-
-    uint16_t Configuration::certificate_hash_http_port() const noexcept
-    {
-        return this->m_certificate_hash_http_port;
-    }
-
-    std::string const &Configuration::certificate_hash_http_address() const noexcept
-    {
-        return this->m_certificate_hash_http_address;
-    }
-
-    std::string const &Configuration::certificate_hash_http_cors_origin() const noexcept
-    {
-        return this->m_certificate_hash_http_cors_origin;
     }
 } // namespace sss::communication
