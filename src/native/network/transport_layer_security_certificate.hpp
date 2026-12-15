@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -358,9 +359,9 @@ namespace sss::communication
         [[nodiscard]] bool is_expired(std::time_t const current_epoch_time = std::time(nullptr)) const noexcept;
 
         /**
-         * @brief Snapshot active SHA-256 leaf certificate hashes (including staged next hash in self-signed mode when ready).
-         * @returns Vector of active SHA-256 leaf fingerprints.
+         * @brief Snapshot active SHA-256 leaf certificate fingerprint.
+         * @returns Active SHA-256 leaf fingerprint, or std::nullopt when absent.
          */
-        [[nodiscard]] std::vector<CertificateSha256Hash> active_certificate_hashes() const;
+        [[nodiscard]] std::optional<CertificateSha256Hash> active_certificate_hash() const noexcept;
     };
 } // namespace sss::communication

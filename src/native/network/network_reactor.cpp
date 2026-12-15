@@ -7,7 +7,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -95,134 +94,9 @@ namespace
     }
 
     /**
-     * @brief Maximum byte capacity for HTTP response headers and JSON payload serialization.
-     */
-    constexpr std::size_t HTTP_RESPONSE_BUFFER_CAPACITY = 512U;
-
-    /**
-     * @brief Per-connection request/write timeout in seconds for the certificate hash HTTP endpoint.
-     */
-    constexpr unsigned int CERTIFICATE_HTTP_TIMEOUT_SECONDS = 5U;
-
-    /**
-     * @brief Idle header-parsing timeout in seconds for the certificate hash HTTP endpoint.
-     */
-    constexpr unsigned int CERTIFICATE_HTTP_HEADER_IDLE_TIMEOUT_SECONDS = 3U;
-
-    /**
-     * @brief Idle keepalive hangup timeout in seconds for the certificate hash HTTP endpoint.
-     */
-    constexpr uint16_t CERTIFICATE_HTTP_IDLE_HANGUP_SECONDS = 5U;
-
-    /**
-     * @brief Maximum concurrent TCP client connections permitted on the certificate hash HTTP endpoint.
-     */
-    constexpr std::size_t MAXIMUM_CONCURRENT_CERTIFICATE_HTTP_CONNECTIONS = 16U;
-
-    /**
-     * @brief Per-connection session state for the plain-HTTP certificate hash endpoint.
-     */
-    struct CertificateHttpSession
-    {
-        /**
-         * @brief Pre-formatted JSON response payload bytes.
-         */
-        char response_body[HTTP_RESPONSE_BUFFER_CAPACITY];
-
-        /**
-         * @brief Total length of response_body in bytes.
-         */
-        std::size_t body_length;
-
-        /**
-         * @brief Number of response_body bytes already transmitted.
-         */
-        std::size_t bytes_written;
-    };
-
-    /**
-     * @brief Encode binary bytes into standard RFC 4648 Base64 text.
-     * @param input_bytes Pointer to raw binary input bytes.
-     * @param input_length Number of bytes to encode.
-     * @returns Base64-encoded ASCII string.
-     */
-    [[nodiscard]] std::string encode_base64(uint8_t const *const input_bytes, std::size_t const input_length)
-    {
-        static char const *const base64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        std::string encoded;
-        if ((input_bytes == nullptr) || (input_length == 0U))
-            return encoded;
-
-        encoded.reserve((((input_length + 2U) / 3U) * 4U));
-        for (std::size_t byte_index = 0U; byte_index < input_length; byte_index += 3U)
-        {
-            uint32_t const octet_zero = static_cast<uint32_t>(input_bytes[byte_index]);
-            uint32_t const octet_one = (((byte_index + 1U) < input_length) ? static_cast<uint32_t>(input_bytes[(byte_index + 1U)]) : 0U);
-            uint32_t const octet_two = (((byte_index + 2U) < input_length) ? static_cast<uint32_t>(input_bytes[(byte_index + 2U)]) : 0U);
-            uint32_t const packed_triple = ((octet_zero << 16U) | (octet_one << 8U) | octet_two);
-
-            encoded.push_back(base64_alphabet[((packed_triple >> 18U) & 0x3FU)]);
-            encoded.push_back(base64_alphabet[((packed_triple >> 12U) & 0x3FU)]);
-            encoded.push_back((((byte_index + 1U) < input_length) ? base64_alphabet[((packed_triple >> 6U) & 0x3FU)] : '='));
-            encoded.push_back((((byte_index + 2U) < input_length) ? base64_alphabet[(packed_triple & 0x3FU)] : '='));
-        }
-        return encoded;
-    }
-
-    /**
-     * @brief Add a named HTTP response header using literal header name and string view value.
-     * @param websocket_instance Target libwebsockets connection instance.
-     * @param header_name Null-terminated HTTP header name ending with ':'.
-     * @param header_value Header value text.
-     * @param header_cursor Current write cursor pointer updated on success.
-     * @param header_end End sentinel pointer of header buffer.
-     * @returns True if header was appended successfully.
-     */
-    [[nodiscard]] bool append_http_header(struct lws *const websocket_instance, char const *const header_name, std::string_view const header_value, unsigned char *&header_cursor, unsigned char *const header_end) noexcept
-    {
-        int const append_status = lws_add_http_header_by_name(websocket_instance, reinterpret_cast<unsigned char const *>(header_name), reinterpret_cast<unsigned char const *>(header_value.data()), static_cast<int>(header_value.size()), &header_cursor, header_end);
-        return (append_status == 0);
-    }
-
-    /**
-     * @brief Emit a zero-body HTTP status response with optional CORS headers and complete the HTTP transaction.
-     * @param websocket_instance Target libwebsockets connection instance.
-     * @param status_code HTTP response status code to emit.
-     * @param allowed_origin CORS Access-Control-Allow-Origin header value (empty omits CORS headers).
-     * @param include_cors_methods True to include Access-Control-Allow-Methods header when CORS is enabled.
-     * @returns 0 on success, or -1 if header serialization fails or transaction closes.
-     */
-    [[nodiscard]] int write_empty_http_status(struct lws *const websocket_instance, unsigned int const status_code, std::string_view const allowed_origin, bool const include_cors_methods) noexcept
-    {
-        uint8_t header_buffer[(LWS_PRE + HTTP_RESPONSE_BUFFER_CAPACITY)]{};
-        unsigned char *header_start = (header_buffer + LWS_PRE);
-        unsigned char *header_cursor = header_start;
-        unsigned char *const header_end = (header_buffer + sizeof(header_buffer));
-
-        bool headers_ok = (lws_add_http_common_headers(websocket_instance, status_code, nullptr, 0, &header_cursor, header_end) == 0);
-        if (!allowed_origin.empty())
-        {
-            headers_ok = (headers_ok && append_http_header(websocket_instance, "Access-Control-Allow-Origin:", allowed_origin, header_cursor, header_end));
-            if (include_cors_methods)
-                headers_ok = (headers_ok && append_http_header(websocket_instance, "Access-Control-Allow-Methods:", "GET, OPTIONS", header_cursor, header_end));
-            headers_ok = (headers_ok && append_http_header(websocket_instance, "Access-Control-Allow-Private-Network:", "true", header_cursor, header_end));
-        }
-        headers_ok = (headers_ok && (lws_finalize_write_http_header(websocket_instance, header_start, &header_cursor, header_end) == 0));
-        if (!headers_ok)
-            return -1;
-
-        return ((lws_http_transaction_completed(websocket_instance) != 0) ? -1 : 0);
-    }
-
-    /**
      * @brief Supported libwebsockets sub-protocol list for WebTransport mesh framing and raw local signaling.
      */
     struct lws_protocols const s_network_protocols[] = {{"webtransport", sss::communication::NetworkReactor::lws_callback, 0, LWS_PROTOCOL_RECEIVE_BUFFER_SIZE, 0, nullptr, LWS_PROTOCOL_RECEIVE_BUFFER_SIZE}, {"raw-shm-signal", sss::communication::NetworkReactor::raw_signal_lws_callback, 0, 0, 0, nullptr, 0}, {nullptr, nullptr, 0, 0, 0, nullptr, 0}};
-
-    /**
-     * @brief Dedicated libwebsockets HTTP protocol descriptor for the optional certificate hash vhost.
-     */
-    struct lws_protocols const s_certificate_http_protocols[] = {{"http", sss::communication::NetworkReactor::certificate_http_lws_callback, sizeof(CertificateHttpSession), 0, 0, nullptr, 0}, {nullptr, nullptr, 0, 0, 0, nullptr, 0}};
 
     /**
      * @brief Backoff delay table in milliseconds for peer keepalive retry.
@@ -233,11 +107,6 @@ namespace
      * @brief Native libwebsockets retry and idle keepalive policy for ping/pong heartbeats.
      */
     static lws_retry_bo_t const s_idle_ping_policy = {s_retry_backoff_table, 3, 3, 5, 15, 20};
-
-    /**
-     * @brief Idle hangup policy isolating slow or inactive clients on the certificate hash HTTP vhost.
-     */
-    static lws_retry_bo_t const s_certificate_http_idle_policy = {nullptr, 0, 0, CERTIFICATE_HTTP_IDLE_HANGUP_SECONDS, CERTIFICATE_HTTP_IDLE_HANGUP_SECONDS, 0};
 
     /**
      * @brief No-op timer callback used to bound kernel polling wait time in libwebsockets.
@@ -253,7 +122,6 @@ namespace sss::communication
     NetworkReactor::NetworkReactor()
         : m_websocket_context(nullptr),
           m_mesh_vhost(nullptr),
-          m_certificate_http_vhost(nullptr),
           m_server_ssl_context(nullptr),
           m_tls_credentials(),
           m_event_listener(nullptr),
@@ -263,10 +131,10 @@ namespace sss::communication
           m_flow_control_paused_streams(),
           m_service_timeout_timer{},
           m_raw_descriptor_callbacks(),
-          m_certificate_hash_http_cors_origin("*"),
-          m_active_certificate_http_connections(),
           m_pending_flush_passes(),
-          m_disconnecting_instances()
+          m_disconnecting_instances(),
+          m_certificate_hash_mutex(),
+          m_current_certificate_hash(std::nullopt)
     {
         lws_set_log_level(0, nullptr);
     }
@@ -274,7 +142,6 @@ namespace sss::communication
     NetworkReactor::NetworkReactor(std::filesystem::path const &certificate_path, std::filesystem::path const &private_key_path)
         : m_websocket_context(nullptr),
           m_mesh_vhost(nullptr),
-          m_certificate_http_vhost(nullptr),
           m_server_ssl_context(nullptr),
           m_tls_credentials(((!certificate_path.empty() && !private_key_path.empty()) ? TransportLayerSecurityCertificate(certificate_path, private_key_path) : TransportLayerSecurityCertificate())),
           m_event_listener(nullptr),
@@ -284,10 +151,10 @@ namespace sss::communication
           m_flow_control_paused_streams(),
           m_service_timeout_timer{},
           m_raw_descriptor_callbacks(),
-          m_certificate_hash_http_cors_origin("*"),
-          m_active_certificate_http_connections(),
           m_pending_flush_passes(),
-          m_disconnecting_instances()
+          m_disconnecting_instances(),
+          m_certificate_hash_mutex(),
+          m_current_certificate_hash(std::nullopt)
     {
         lws_set_log_level(0, nullptr);
     }
@@ -362,12 +229,8 @@ namespace sss::communication
         return (this->lookup_lws(transport_handle) != nullptr);
     }
 
-    void NetworkReactor::initialize(uint16_t const listen_port, std::size_t const buffer_size_bytes, std::string const &listen_address, uint16_t const certificate_hash_http_port, std::string const &certificate_hash_http_address, std::string const &certificate_hash_http_cors_origin)
+    void NetworkReactor::initialize(uint16_t const listen_port, std::size_t const buffer_size_bytes, std::string const &listen_address)
     {
-        if ((certificate_hash_http_cors_origin.find('\r') != std::string::npos) || (certificate_hash_http_cors_origin.find('\n') != std::string::npos))
-            throw std::invalid_argument("certificate_hash_http_cors_origin must not contain CR or LF characters");
-        this->m_certificate_hash_http_cors_origin = certificate_hash_http_cors_origin;
-
         struct lws_context_creation_info creation_info;
         std::memset(&creation_info, 0, sizeof(creation_info));
 
@@ -401,6 +264,13 @@ namespace sss::communication
         vhost_creation_info.user = this;
         vhost_creation_info.retry_and_idle_policy = &s_idle_ping_policy;
 
+        auto const initial_credentials = this->m_tls_credentials.active_credentials();
+        if (initial_credentials == nullptr)
+        {
+            this->destroy();
+            throw std::runtime_error("TLS credentials are empty or invalid");
+        }
+
         std::string certificate_path_storage;
         std::string private_key_path_storage;
         std::string certificate_pem_storage;
@@ -414,8 +284,8 @@ namespace sss::communication
         }
         else
         {
-            certificate_pem_storage = this->m_tls_credentials.certificate_pem();
-            private_key_pem_storage = this->m_tls_credentials.private_key_pem();
+            certificate_pem_storage = initial_credentials->certificate_pem;
+            private_key_pem_storage = initial_credentials->private_key_pem;
             if ((certificate_pem_storage.size() > static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())) || (private_key_pem_storage.size() > static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())))
             {
                 this->destroy();
@@ -450,44 +320,27 @@ namespace sss::communication
             throw std::runtime_error("Failed to initialize communication on address " + listen_address + " port " + std::to_string(listen_port));
         }
 
-        if (certificate_hash_http_port != 0U)
         {
-            struct lws_context_creation_info http_vhost_info;
-            std::memset(&http_vhost_info, 0, sizeof(http_vhost_info));
-
-            http_vhost_info.port = static_cast<int>(certificate_hash_http_port);
-            http_vhost_info.iface = (((certificate_hash_http_address == "0.0.0.0") || certificate_hash_http_address.empty()) ? nullptr : certificate_hash_http_address.c_str());
-            http_vhost_info.vhost_name = "cert-hash-http";
-            http_vhost_info.protocols = s_certificate_http_protocols;
-            http_vhost_info.user = this;
-            http_vhost_info.timeout_secs = CERTIFICATE_HTTP_TIMEOUT_SECONDS;
-            http_vhost_info.timeout_secs_ah_idle = CERTIFICATE_HTTP_HEADER_IDLE_TIMEOUT_SECONDS;
-            http_vhost_info.retry_and_idle_policy = &s_certificate_http_idle_policy;
-            http_vhost_info.options = (LWS_SERVER_OPTION_ALLOW_LISTEN_SHARE | LWS_SERVER_OPTION_DISABLE_IPV6);
-
-            struct lws_vhost *const certificate_http_vhost = lws_create_vhost(this->m_websocket_context, &http_vhost_info);
-            if (certificate_http_vhost == nullptr)
-            {
-                this->destroy();
-                throw std::runtime_error("Failed to initialize certificate hash HTTP endpoint on address " + certificate_hash_http_address + " port " + std::to_string(certificate_hash_http_port));
-            }
-            this->m_certificate_http_vhost = certificate_http_vhost;
+            std::lock_guard<std::mutex> hash_lock(this->m_certificate_hash_mutex);
+            this->m_current_certificate_hash = initial_credentials->sha256_hash;
         }
     }
 
     void NetworkReactor::destroy() noexcept
     {
+        {
+            std::lock_guard<std::mutex> hash_lock(this->m_certificate_hash_mutex);
+            this->m_current_certificate_hash = std::nullopt;
+        }
         if (this->m_websocket_context != nullptr)
         {
             lws_sul_cancel(&this->m_service_timeout_timer);
             struct lws_context *context_to_destroy = this->m_websocket_context;
             this->m_websocket_context = nullptr;
             this->m_mesh_vhost = nullptr;
-            this->m_certificate_http_vhost = nullptr;
             lws_context_destroy(context_to_destroy);
         }
         this->m_raw_descriptor_callbacks.clear();
-        this->m_active_certificate_http_connections.clear();
         this->m_pending_flush_passes.clear();
         this->m_disconnecting_instances.clear();
         this->m_server_ssl_context = nullptr;
@@ -774,6 +627,10 @@ namespace sss::communication
                     for (std::unique_ptr<X509, decltype(&X509_free)> &intermediate_certificate : intermediate_certificates)
                         if (SSL_CTX_add_extra_chain_cert(this->m_server_ssl_context, intermediate_certificate.get()) == 1)
                             (void)intermediate_certificate.release();
+                    {
+                        std::lock_guard<std::mutex> hash_lock(this->m_certificate_hash_mutex);
+                        this->m_current_certificate_hash = credentials->sha256_hash;
+                    }
                 }
                 else if (previous_certificate != nullptr)
                 {
@@ -802,6 +659,17 @@ namespace sss::communication
     TransportLayerSecurityCertificate &NetworkReactor::tls_credentials() noexcept
     {
         return this->m_tls_credentials;
+    }
+
+    TransportLayerSecurityCertificate const &NetworkReactor::tls_credentials() const noexcept
+    {
+        return this->m_tls_credentials;
+    }
+
+    std::optional<CertificateSha256Hash> NetworkReactor::current_certificate_hash() const
+    {
+        std::lock_guard<std::mutex> hash_lock(this->m_certificate_hash_mutex);
+        return this->m_current_certificate_hash;
     }
 
     int NetworkReactor::raw_signal_lws_callback(struct lws *websocket_instance, enum lws_callback_reasons const reason, void * /* user_data */, void * /* inbound_data */, std::size_t const /* length */)
@@ -933,150 +801,6 @@ namespace sss::communication
         }
 
         return 0;
-    }
-
-    int NetworkReactor::certificate_http_lws_callback(struct lws *websocket_instance, enum lws_callback_reasons const reason, void *user_data, void *inbound_data, std::size_t const length)
-    {
-        struct lws_context *const context = lws_get_context(websocket_instance);
-        if (context == nullptr)
-            return lws_callback_http_dummy(websocket_instance, reason, user_data, inbound_data, length);
-
-        NetworkReactor *const reactor = static_cast<NetworkReactor *>(lws_context_user(context));
-        if (reactor == nullptr)
-            return lws_callback_http_dummy(websocket_instance, reason, user_data, inbound_data, length);
-
-        return reactor->handle_certificate_http_event(websocket_instance, reason, user_data, inbound_data, length);
-    }
-
-    int NetworkReactor::handle_certificate_http_event(struct lws *websocket_instance, enum lws_callback_reasons const reason, void *user_data, void *inbound_data, std::size_t const length)
-    {
-        switch (reason)
-        {
-            case LWS_CALLBACK_FILTER_NETWORK_CONNECTION:
-            {
-                if (this->m_active_certificate_http_connections.size() >= MAXIMUM_CONCURRENT_CERTIFICATE_HTTP_CONNECTIONS)
-                    return -1;
-                return 0;
-            }
-
-            case LWS_CALLBACK_SERVER_NEW_CLIENT_INSTANTIATED:
-            {
-                if (websocket_instance != nullptr)
-                    this->m_active_certificate_http_connections.insert(websocket_instance);
-                return 0;
-            }
-
-            case LWS_CALLBACK_CLOSED_HTTP:
-            case LWS_CALLBACK_WSI_DESTROY:
-            {
-                if (websocket_instance != nullptr)
-                    this->m_active_certificate_http_connections.erase(websocket_instance);
-                return lws_callback_http_dummy(websocket_instance, reason, user_data, inbound_data, length);
-            }
-
-            case LWS_CALLBACK_HTTP:
-            {
-                if (websocket_instance != nullptr)
-                    this->m_active_certificate_http_connections.insert(websocket_instance);
-
-                std::string_view const request_uri(((inbound_data != nullptr) ? static_cast<char const *>(inbound_data) : ""), length);
-                if (lws_hdr_total_length(websocket_instance, WSI_TOKEN_OPTIONS_URI) > 0)
-                    return write_empty_http_status(websocket_instance, HTTP_STATUS_NO_CONTENT, this->m_certificate_hash_http_cors_origin, true);
-
-                if (lws_hdr_total_length(websocket_instance, WSI_TOKEN_GET_URI) == 0)
-                    return write_empty_http_status(websocket_instance, HTTP_STATUS_METHOD_NOT_ALLOWED, std::string_view{}, false);
-
-                if (request_uri != "/certificate-hashes")
-                    return write_empty_http_status(websocket_instance, HTTP_STATUS_NOT_FOUND, std::string_view{}, false);
-
-                auto *const session = static_cast<CertificateHttpSession *>(user_data);
-                if (session == nullptr)
-                    return -1;
-
-                std::vector<CertificateSha256Hash> const hashes = this->m_tls_credentials.active_certificate_hashes();
-                std::string json_payload = (this->m_tls_credentials.is_self_signed() ? "{\"self_signed\":true,\"hashes\":[" : "{\"self_signed\":false,\"hashes\":[");
-                for (std::size_t hash_index = 0U; hash_index < hashes.size(); ++hash_index)
-                {
-                    if (hash_index > 0U)
-                        json_payload.push_back(',');
-                    json_payload.push_back('"');
-                    json_payload += encode_base64(hashes[hash_index].data(), hashes[hash_index].size());
-                    json_payload.push_back('"');
-                }
-                json_payload += "]}";
-
-                if (json_payload.size() > sizeof(session->response_body))
-                    return -1;
-
-                std::memcpy(session->response_body, json_payload.data(), json_payload.size());
-                session->body_length = json_payload.size();
-                session->bytes_written = 0U;
-
-                uint8_t header_buffer[(LWS_PRE + HTTP_RESPONSE_BUFFER_CAPACITY)]{};
-                unsigned char *header_start = (header_buffer + LWS_PRE);
-                unsigned char *header_cursor = header_start;
-                unsigned char *const header_end = (header_buffer + sizeof(header_buffer));
-
-                bool headers_ok = (lws_add_http_common_headers(websocket_instance, HTTP_STATUS_OK, "application/json", static_cast<lws_filepos_t>(session->body_length), &header_cursor, header_end) == 0);
-                headers_ok = (headers_ok && append_http_header(websocket_instance, "Cache-Control:", "no-store", header_cursor, header_end));
-                if (!this->m_certificate_hash_http_cors_origin.empty())
-                {
-                    headers_ok = (headers_ok && append_http_header(websocket_instance, "Access-Control-Allow-Origin:", this->m_certificate_hash_http_cors_origin, header_cursor, header_end));
-                    headers_ok = (headers_ok && append_http_header(websocket_instance, "Access-Control-Allow-Private-Network:", "true", header_cursor, header_end));
-                }
-                headers_ok = (headers_ok && (lws_finalize_write_http_header(websocket_instance, header_start, &header_cursor, header_end) == 0));
-                if (!headers_ok)
-                    return -1;
-
-                lws_callback_on_writable(websocket_instance);
-                return 0;
-            }
-
-            case LWS_CALLBACK_HTTP_WRITEABLE:
-            {
-                auto *const session = static_cast<CertificateHttpSession *>(user_data);
-                if (session == nullptr)
-                    return -1;
-
-                if (lws_send_pipe_choked(websocket_instance) != 0)
-                {
-                    lws_callback_on_writable(websocket_instance);
-                    return 0;
-                }
-
-                while (session->bytes_written < session->body_length)
-                {
-                    if (lws_send_pipe_choked(websocket_instance) != 0)
-                    {
-                        lws_callback_on_writable(websocket_instance);
-                        return 0;
-                    }
-
-                    std::size_t const remaining_bytes = (session->body_length - session->bytes_written);
-                    std::size_t const chunk_length = std::min<std::size_t>(remaining_bytes, HTTP_RESPONSE_BUFFER_CAPACITY);
-                    bool const is_final_chunk = ((session->bytes_written + chunk_length) == session->body_length);
-                    enum lws_write_protocol const write_protocol = (is_final_chunk ? LWS_WRITE_HTTP_FINAL : LWS_WRITE_HTTP);
-
-                    uint8_t write_buffer[(LWS_PRE + HTTP_RESPONSE_BUFFER_CAPACITY)]{};
-                    std::memcpy((write_buffer + LWS_PRE), (session->response_body + session->bytes_written), chunk_length);
-                    int const written = lws_write(websocket_instance, (write_buffer + LWS_PRE), chunk_length, write_protocol);
-                    if (written < 0)
-                        return -1;
-
-                    session->bytes_written += static_cast<std::size_t>(written);
-                    if (static_cast<std::size_t>(written) < chunk_length)
-                    {
-                        lws_callback_on_writable(websocket_instance);
-                        return 0;
-                    }
-                }
-
-                return ((lws_http_transaction_completed(websocket_instance) != 0) ? -1 : 0);
-            }
-
-            default:
-                return lws_callback_http_dummy(websocket_instance, reason, user_data, inbound_data, length);
-        }
     }
 
     void NetworkReactor::request_poll() noexcept

@@ -48,6 +48,32 @@ namespace sss::communication
     using NodeIdentifier = std::array<uint8_t, NODE_IDENTIFIER_BYTE_LENGTH>;
 
     /**
+     * @brief Size in bytes of a SHA-256 certificate digest.
+     */
+    constexpr std::size_t CERTIFICATE_HASH_BYTE_LENGTH = 32;
+
+    /**
+     * @brief Raw SHA-256 fingerprint of a DER-encoded X.509 certificate leaf.
+     */
+    using CertificateHash = std::array<uint8_t, CERTIFICATE_HASH_BYTE_LENGTH>;
+
+    /**
+     * @brief Snapshot of the currently active TLS certificate SHA-256 fingerprint and trust mode.
+     */
+    struct CertificateHashSnapshot
+    {
+        /**
+         * @brief True when ephemeral self-signed credentials are active, false for CA-signed credentials.
+         */
+        bool self_signed{false};
+
+        /**
+         * @brief Active SHA-256 leaf certificate fingerprint currently loaded into SSL_CTX, or std::nullopt when absent.
+         */
+        std::optional<CertificateHash> hash{std::nullopt};
+    };
+
+    /**
      * @brief A message delivered across the mesh network.
      */
     struct Message
@@ -205,6 +231,18 @@ namespace sss::communication
          * @returns Binary node identifier array.
          */
         [[nodiscard]] NodeIdentifier node_identifier() const noexcept;
+
+        /**
+         * @brief Get a thread-safe snapshot of the currently loaded TLS certificate SHA-256 fingerprint and trust mode.
+         * @returns Snapshot containing self-signed status and active SHA-256 certificate fingerprint.
+         */
+        [[nodiscard]] CertificateHashSnapshot certificate_hash() const;
+
+        /**
+         * @brief Serialize the currently loaded TLS certificate SHA-256 fingerprint and trust mode as a JSON object string.
+         * @returns JSON string formatted as {"self_signed":true|false,"hash":"<base64>"|null}.
+         */
+        [[nodiscard]] std::string certificate_hash_json() const;
 
     private:
         /**

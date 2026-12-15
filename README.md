@@ -1,7 +1,5 @@
 # SSS Communication
-A high-throughput, low-latency peer-to-peer mesh networking library for distributed C++ applications.
-
----
+A high-throughput low-latency peer-to-peer mesh networking library for distributed applications using WebTransport.
 
 This project provides mesh networking for distributed C++ applications using two transport mechanisms:
 1. **WebTransport over HTTP/3 (QUIC)**: Transmits messages over network interfaces.
@@ -55,9 +53,6 @@ The configuration file expects a YAML document with the following properties:
 |`shared_memory_lease_timeout_milliseconds`|`number`|`30000`|*Optional* - Timeout in milliseconds before an unacknowledged shared memory lease expires.|
 |`tls_certificate_path`|`string`|`""`|*Optional* - Path to a PEM-encoded CA-signed leaf or fullchain TLS certificate file. If omitted (alongside `tls_private_key_path`), ephemeral 14-day self-signed certificates are generated in RAM and rotated every 7 days.|
 |`tls_private_key_path`|`string`|`""`|*Optional* - Path to the matching PEM-encoded TLS private key file (required whenever `tls_certificate_path` is specified).|
-|`certificate_hash_http_port`|`number`|`0`|*Optional* - TCP port serving a read-only plain-HTTP `GET /certificate-hashes` JSON endpoint for WebTransport `serverCertificateHashes` discovery (`0` disables the endpoint).|
-|`certificate_hash_http_address`|`string`|`"127.0.0.1"`|*Optional* - Host IPv4 bind address for the opt-in certificate hash HTTP endpoint.|
-|`certificate_hash_http_cors_origin`|`string`|`"*"`|*Optional* - Value emitted in `Access-Control-Allow-Origin` responses from the certificate hash HTTP endpoint (`""` disables CORS headers; CR/LF characters are rejected).|
 
 An example configuration structure could look like the following:
 ```yaml
@@ -124,9 +119,6 @@ communication:
   shared_memory_lease_timeout_milliseconds: 30000
   tls_certificate_path: ""
   tls_private_key_path: ""
-  certificate_hash_http_port: 0
-  certificate_hash_http_address: "127.0.0.1"
-  certificate_hash_http_cors_origin: "*"
 ```
 
 ### Directional Subject Filtering (`limit`)
@@ -166,10 +158,10 @@ On asynchronous networks, continuation chunks can arrive at a relay node before 
   * **Subject Disallowed**: If chunk index 0 contains a disallowed subject, all buffered continuation chunks for that sequence are immediately purged and dropped. No data leaks to the restricted peer.
   * **Timeout Eviction**: If chunk index 0 does not arrive before the sequence reassembly timeout, buffered continuation chunks expire and are evicted without forwarding.
 
-### TLS Certificates and Certificate-Hash Endpoint
+### TLS Certificates and Certificate-Hash Access
 * **CA-Signed Mode**: Set both `tls_certificate_path` (leaf or full PEM chain) and `tls_private_key_path` together; specifying only one path, or providing missing, malformed, expired, or key-mismatched files throws during initialization. Every 60 seconds, file identity changes on disk (including symlink updates and atomic-rename renewals) hot-reload automatically without disconnecting existing peers. If a CA-signed certificate expires without valid renewed files on disk, the engine fails closed and shuts down cleanly without throwing (tearing down listeners and returning `false` from `process()` and `broadcast()`).
 * **Self-Signed Fallback**: When both paths are omitted, ephemeral 14-day ECDSA P-256 certificates are generated in RAM and rotated proactively every 7 days.
-* **Opt-In `GET /certificate-hashes` HTTP Endpoint**: Enabled when `certificate_hash_http_port` is greater than `0` (bound to `certificate_hash_http_address`, defaulting to `127.0.0.1`). Responds to `GET /certificate-hashes` with `200 OK` JSON (`{"self_signed": true|false, "hashes": ["<base64-sha256>", ...]}`) and `Cache-Control: no-store`, handles `OPTIONS` preflight requests with `204 No Content`, and returns `404` or `405` for unsupported URIs or HTTP methods. CORS headers (`Access-Control-Allow-Origin`, `Access-Control-Allow-Methods`, and `Access-Control-Allow-Private-Network`) are governed by `certificate_hash_http_cors_origin` (default `"*"`, `""` disables CORS headers, CR/LF characters are rejected). Connections are isolated by short per-connection timeouts (5-second request/idle timeout, 3-second header idle timeout) and a 16-connection concurrency limit.
+* **Host-Served Certificate Hash**: Call `Communication::certificate_hash()` to retrieve a thread-safe `CertificateHashSnapshot` (`self_signed` flag plus `std::optional<CertificateHash>` containing the 32-byte SHA-256 leaf fingerprint currently loaded into `SSL_CTX`), or `Communication::certificate_hash_json()` to serialize `{"self_signed": true|false, "hash": "<base64-sha256>"|null}` for your own HTTP/HTTPS endpoint so WebTransport clients can configure `serverCertificateHashes`.
 
 ## Core Architecture
 ### Transport Mechanics
@@ -188,7 +180,7 @@ On asynchronous networks, continuation chunks can arrive at a relay node before 
 ### Wire Protocol and Security
 * **Static Nanopb & Varint Framing**: Encodes protocol frames through a static allocation-free nanopb codec behind variable-length integer (varint) frame prefixes to minimize header overhead and avoid runtime Protobuf heap churn.
 * **Split-Horizon Relaying**: Prevents message reflection loops across multi-hop mesh topologies.
-* **Optional CA Certificates & In-Memory Self-Signed Fallback**: Loads CA-signed PEM certificate chains with strict startup validation, automatic hot-reload when certificate/key files change on disk (including symlink/atomic-rename renewals), and fail-closed non-throwing shutdown if a CA-signed certificate expires without renewal, or falls back to rotating ephemeral ECDSA P-256 credentials in RAM when omitted (with an opt-in, timeout-isolated, concurrency-capped plain-HTTP `GET /certificate-hashes` endpoint and configurable CORS origin).
+* **Optional CA Certificates & In-Memory Self-Signed Fallback**: Loads CA-signed PEM certificate chains with strict startup validation, automatic hot-reload when certificate/key files change on disk (including symlink/atomic-rename renewals), and fail-closed non-throwing shutdown if a CA-signed certificate expires without renewal, or falls back to rotating ephemeral ECDSA P-256 credentials in RAM when omitted (exposing the currently loaded SHA-256 leaf fingerprint via `Communication::certificate_hash()` and `Communication::certificate_hash_json()`).
 
 ### Reliability Modes
 

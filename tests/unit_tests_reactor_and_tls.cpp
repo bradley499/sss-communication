@@ -1,7 +1,6 @@
 #include "unit_test_fixture.hpp"
 
 #include <arpa/inet.h>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -180,37 +179,6 @@ namespace
     }
 
     /**
-     * @brief Reserve a locally available loopback TCP port and release the probe socket cleanly.
-     * @returns Unused TCP port number on 127.0.0.1.
-     */
-    [[nodiscard]] uint16_t allocate_free_loopback_tcp_port()
-    {
-        int const probe_socket = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (probe_socket < 0)
-            throw std::runtime_error("Failed to create probe TCP socket");
-
-        struct sockaddr_in bind_address{};
-        bind_address.sin_family = AF_INET;
-        bind_address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        bind_address.sin_port = 0;
-        if (::bind(probe_socket, reinterpret_cast<struct sockaddr *>(&bind_address), sizeof(bind_address)) != 0)
-        {
-            ::close(probe_socket);
-            throw std::runtime_error("Failed to bind ephemeral loopback port");
-        }
-
-        socklen_t address_length = sizeof(bind_address);
-        if (::getsockname(probe_socket, reinterpret_cast<struct sockaddr *>(&bind_address), &address_length) != 0)
-        {
-            ::close(probe_socket);
-            throw std::runtime_error("Failed to query ephemeral loopback port");
-        }
-        uint16_t const port = ntohs(bind_address.sin_port);
-        ::close(probe_socket);
-        return port;
-    }
-
-    /**
      * @brief Reserve a locally available loopback UDP port and release the probe socket cleanly.
      * @returns Unused UDP port number on 127.0.0.1.
      */
@@ -239,87 +207,6 @@ namespace
         uint16_t const port = ntohs(bind_address.sin_port);
         ::close(probe_socket);
         return port;
-    }
-
-    /**
-     * @brief Open a non-blocking loopback TCP socket connected toward port.
-     * @param port Bound TCP port on 127.0.0.1.
-     * @returns Connected client socket descriptor, or -1 on error.
-     */
-    [[nodiscard]] int open_loopback_tcp_socket(uint16_t const port)
-    {
-        int const client_socket = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (client_socket < 0)
-            return -1;
-
-        int const flags = ::fcntl(client_socket, F_GETFL, 0);
-        ::fcntl(client_socket, F_SETFL, (flags | O_NONBLOCK));
-
-        struct sockaddr_in server_address{};
-        server_address.sin_family = AF_INET;
-        server_address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        server_address.sin_port = htons(port);
-        (void)::connect(client_socket, reinterpret_cast<struct sockaddr *>(&server_address), sizeof(server_address));
-        return client_socket;
-    }
-
-    /**
-     * @brief Execute a plain HTTP request against NetworkReactor while pumping its single-threaded loop.
-     * @param reactor Active NetworkReactor hosting the HTTP endpoint.
-     * @param port Bound TCP port on 127.0.0.1.
-     * @param request Raw HTTP request bytes.
-     * @returns Complete HTTP response payload read from socket.
-     */
-    [[nodiscard]] std::string exchange_http_request(NetworkReactor &reactor, uint16_t const port, std::string_view const request)
-    {
-        int const client_socket = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (client_socket < 0)
-            return {};
-
-        int const flags = ::fcntl(client_socket, F_GETFL, 0);
-        ::fcntl(client_socket, F_SETFL, (flags | O_NONBLOCK));
-
-        struct sockaddr_in server_address{};
-        server_address.sin_family = AF_INET;
-        server_address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        server_address.sin_port = htons(port);
-        (void)::connect(client_socket, reinterpret_cast<struct sockaddr *>(&server_address), sizeof(server_address));
-
-        std::size_t bytes_sent = 0U;
-        std::string response;
-        auto const deadline = (std::chrono::steady_clock::now() + std::chrono::seconds(3));
-        while (std::chrono::steady_clock::now() < deadline)
-        {
-            (void)reactor.service(5);
-
-            if (bytes_sent < request.size())
-            {
-                ssize_t const written = ::send(client_socket, (request.data() + bytes_sent), (request.size() - bytes_sent), MSG_NOSIGNAL);
-                if (written > 0)
-                    bytes_sent += static_cast<std::size_t>(written);
-            }
-
-            char read_buffer[2048];
-            ssize_t const read_result = ::recv(client_socket, read_buffer, sizeof(read_buffer), 0);
-            if (read_result > 0)
-                response.append(read_buffer, static_cast<std::size_t>(read_result));
-            else if (read_result == 0)
-                break;
-
-            std::size_t const header_end = response.find("\r\n\r\n");
-            if (header_end != std::string::npos)
-            {
-                if ((response.rfind("HTTP/1.1 204", 0U) == 0U) || (response.rfind("HTTP/1.1 404", 0U) == 0U) || (response.rfind("HTTP/1.1 405", 0U) == 0U))
-                    break;
-
-                std::size_t const body_offset = (header_end + 4U);
-                if ((response.find("}]", body_offset) != std::string::npos) || (response.find("</html>", body_offset) != std::string::npos))
-                    break;
-            }
-        }
-
-        ::close(client_socket);
-        return response;
     }
 } // namespace
 
@@ -455,8 +342,8 @@ TEST(ReactorAndTlsSuite, TlsCertificateFileBackedCaChainValidationAndHotReload)
     EXPECT_FALSE(file_backed_tls.is_self_signed());
     EXPECT_EQ(file_backed_tls.certificate_path(), certificate_path);
     EXPECT_EQ(file_backed_tls.private_key_path(), private_key_path);
-    std::vector<CertificateSha256Hash> const initial_hashes = file_backed_tls.active_certificate_hashes();
-    ASSERT_EQ(initial_hashes.size(), 1U);
+    std::optional<CertificateSha256Hash> const initial_hash = file_backed_tls.active_certificate_hash();
+    ASSERT_TRUE(initial_hash.has_value());
 
     // Reactor boots cleanly with external fullchain CA certificate and key.
     NetworkReactor file_backed_reactor(certificate_path, private_key_path);
@@ -494,7 +381,7 @@ TEST(ReactorAndTlsSuite, TlsCertificateFileBackedCaChainValidationAndHotReload)
     std::filesystem::last_write_time(certificate_path, (std::filesystem::last_write_time(certificate_path) + std::chrono::seconds(5)));
     EXPECT_TRUE(file_backed_tls.needs_rotation(std::chrono::steady_clock::now()));
     EXPECT_FALSE(file_backed_tls.rotate(std::chrono::steady_clock::now()));
-    EXPECT_EQ(file_backed_tls.active_certificate_hashes(), initial_hashes);
+    EXPECT_EQ(file_backed_tls.active_certificate_hash(), initial_hash);
 
     write_text_file(certificate_path, (encode_certificate_to_pem(leaf_certificate_two.get()) + encode_certificate_to_pem(root_certificate.get())));
     write_text_file(private_key_path, encode_private_key_to_pem(leaf_key_two.get()));
@@ -503,9 +390,9 @@ TEST(ReactorAndTlsSuite, TlsCertificateFileBackedCaChainValidationAndHotReload)
     EXPECT_TRUE(file_backed_tls.needs_rotation(std::chrono::steady_clock::now()));
     EXPECT_TRUE(file_backed_tls.rotate(std::chrono::steady_clock::now()));
     EXPECT_FALSE(file_backed_tls.needs_rotation(std::chrono::steady_clock::now()));
-    std::vector<CertificateSha256Hash> const reloaded_hashes = file_backed_tls.active_certificate_hashes();
-    ASSERT_EQ(reloaded_hashes.size(), 1U);
-    EXPECT_NE(reloaded_hashes[0], initial_hashes[0]);
+    std::optional<CertificateSha256Hash> const reloaded_hash = file_backed_tls.active_certificate_hash();
+    ASSERT_TRUE(reloaded_hash.has_value());
+    EXPECT_NE(reloaded_hash.value(), initial_hash.value());
 
     // Same-mtime atomic rename() replacement must still be detected by POSIX stat() inode/ctime metadata.
     auto const original_certificate_mtime = std::filesystem::last_write_time(certificate_path);
@@ -577,128 +464,117 @@ TEST(ReactorAndTlsSuite, NetworkReactorAndCommunicationManagerShutDownWithoutThr
     EXPECT_FALSE(manager_staged_message);
     EXPECT_FALSE(manager.broadcast("after/expiry", std::string_view("payload"), ReliabilityMode::RELIABLE));
     EXPECT_FALSE(manager.process(0U));
+    CertificateHashSnapshot const expired_snapshot = manager.certificate_hash();
+    EXPECT_FALSE(expired_snapshot.self_signed);
+    EXPECT_FALSE(expired_snapshot.hash.has_value());
+    EXPECT_EQ(manager.certificate_hash_json(), "{\"self_signed\":false,\"hash\":null}");
 
     std::filesystem::remove_all(temp_directory);
 }
 
 /**
- * @brief Verify opt-in libwebsockets HTTP /certificate-hashes endpoint serves JSON hashes, CORS headers, and 404/405 guards.
+ * @brief Verify public Communication certificate_hash() and certificate_hash_json() in self-signed mode and across rotation.
  */
-TEST(ReactorAndTlsSuite, NetworkReactorCertificateHashHttpEndpoint)
+TEST(ReactorAndTlsSuite, CommunicationCertificateHashSelfSignedAndRotation)
 {
-    uint16_t const http_port = allocate_free_loopback_tcp_port();
-    NetworkReactor reactor;
-    reactor.initialize(0U, 128U, "127.0.0.1", http_port, "127.0.0.1");
+    NetworkReactor uninitialized_reactor;
+    EXPECT_FALSE(uninitialized_reactor.current_certificate_hash().has_value());
+    uninitialized_reactor.initialize(0U, 128U, "127.0.0.1");
+    ASSERT_TRUE(uninitialized_reactor.current_certificate_hash().has_value());
+    ASSERT_TRUE(uninitialized_reactor.tls_credentials().active_certificate_hash().has_value());
+    EXPECT_EQ(uninitialized_reactor.current_certificate_hash().value(), uninitialized_reactor.tls_credentials().active_certificate_hash().value());
+    uninitialized_reactor.destroy();
+    EXPECT_FALSE(uninitialized_reactor.current_certificate_hash().has_value());
 
-    std::vector<CertificateSha256Hash> const hashes = reactor.tls_credentials().active_certificate_hashes();
-    ASSERT_FALSE(hashes.empty());
-    std::string const expected_hash_base64 = encode_hash_base64(hashes[0]);
+    std::filesystem::path const temp_directory = (std::filesystem::temp_directory_path() / "sss_comm_cert_hash_test");
+    std::filesystem::remove_all(temp_directory);
+    std::filesystem::create_directories(temp_directory);
 
-    std::string const get_response = exchange_http_request(reactor, http_port, "GET /certificate-hashes HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    EXPECT_NE(get_response.find("HTTP/1.1 200"), std::string::npos);
-    EXPECT_NE(get_response.find("application/json"), std::string::npos);
-    EXPECT_NE(get_response.find("Access-Control-Allow-Origin: *"), std::string::npos);
-    EXPECT_NE(get_response.find("Access-Control-Allow-Private-Network: true"), std::string::npos);
-    EXPECT_NE(get_response.find("\"self_signed\":true"), std::string::npos);
-    EXPECT_NE(get_response.find(expected_hash_base64), std::string::npos);
+    uint16_t const udp_port = allocate_free_loopback_udp_port();
+    std::filesystem::path const configuration_path = (temp_directory / "config.yaml");
+    write_text_file(configuration_path, ("communication:\n  listen_port: " + std::to_string(udp_port) + "\n  listen_address: \"127.0.0.1\"\n  prefer_shared_memory: false\n"));
 
-    std::string const not_found_response = exchange_http_request(reactor, http_port, "GET /unknown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    EXPECT_NE(not_found_response.find("HTTP/1.1 404"), std::string::npos);
+    {
+        Communication communication(configuration_path);
+        CertificateHashSnapshot const snapshot = communication.certificate_hash();
+        EXPECT_TRUE(snapshot.self_signed);
+        ASSERT_TRUE(snapshot.hash.has_value());
+        EXPECT_EQ(snapshot.hash.value().size(), CERTIFICATE_HASH_BYTE_LENGTH);
 
-    std::string const method_not_allowed_response = exchange_http_request(reactor, http_port, "POST /certificate-hashes HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    EXPECT_NE(method_not_allowed_response.find("HTTP/1.1 405"), std::string::npos);
+        std::string const expected_json = ("{\"self_signed\":true,\"hash\":\"" + encode_hash_base64(snapshot.hash.value()) + "\"}");
+        EXPECT_EQ(communication.certificate_hash_json(), expected_json);
+    }
 
-    std::string const options_response = exchange_http_request(reactor, http_port, "OPTIONS /certificate-hashes HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    EXPECT_NE(options_response.find("HTTP/1.1 204"), std::string::npos);
-    EXPECT_NE(options_response.find("Access-Control-Allow-Origin: *"), std::string::npos);
+    uint16_t const rotation_udp_port = allocate_free_loopback_udp_port();
+    YAML::Node const manager_yaml = YAML::Load("listen_port: " + std::to_string(rotation_udp_port) + "\nlisten_address: \"127.0.0.1\"\nprefer_shared_memory: false\n");
+    TestCommunicationManager manager{Configuration(manager_yaml)};
 
-    reactor.destroy();
+    CertificateHashSnapshot const initial_snapshot = manager.certificate_hash();
+    EXPECT_TRUE(initial_snapshot.self_signed);
+    ASSERT_TRUE(initial_snapshot.hash.has_value());
+
+    std::chrono::steady_clock::time_point const rotation_time = (std::chrono::steady_clock::now() + std::chrono::hours((24 * 8)));
+    manager.network_reactor().rotate_tls_certificate(rotation_time);
+
+    CertificateHashSnapshot const rotated_snapshot = manager.certificate_hash();
+    EXPECT_TRUE(rotated_snapshot.self_signed);
+    ASSERT_TRUE(rotated_snapshot.hash.has_value());
+    EXPECT_NE(rotated_snapshot.hash.value(), initial_snapshot.hash.value());
+    EXPECT_EQ(manager.certificate_hash_json(), ("{\"self_signed\":true,\"hash\":\"" + encode_hash_base64(rotated_snapshot.hash.value()) + "\"}"));
+
+    std::filesystem::remove_all(temp_directory);
 }
 
 /**
- * @brief Verify CORS origin customization/disablement, CR/LF validation, and concurrent connection capping on the HTTP endpoint.
+ * @brief Verify CommunicationManager certificate_hash() and certificate_hash_json() in file-backed CA mode across hot-reload.
  */
-TEST(ReactorAndTlsSuite, NetworkReactorCertificateHashHttpCorsAndConnectionCap)
+TEST(ReactorAndTlsSuite, CommunicationManagerCertificateHashFileBackedReloadAndExpiry)
 {
-    uint16_t const rejected_port = allocate_free_loopback_tcp_port();
-    NetworkReactor rejected_reactor;
-    EXPECT_THROW(rejected_reactor.initialize(0U, 128U, "127.0.0.1", rejected_port, "127.0.0.1", "https://bad\r\norigin"), std::invalid_argument);
-    rejected_reactor.destroy();
+    std::filesystem::path const temp_directory = (std::filesystem::temp_directory_path() / "sss_ca_cert_hash_test");
+    std::filesystem::remove_all(temp_directory);
+    std::filesystem::create_directories(temp_directory);
 
-    uint16_t const custom_cors_port = allocate_free_loopback_tcp_port();
-    NetworkReactor custom_cors_reactor;
-    custom_cors_reactor.initialize(0U, 128U, "127.0.0.1", custom_cors_port, "127.0.0.1", "https://dashboard.example.com");
+    auto const root_key = generate_test_ec_key();
+    auto const root_certificate = create_signed_test_certificate("Test Root CA", nullptr, root_key.get(), root_key.get(), -3600L, (86400L * 365L));
+    auto const leaf_key_one = generate_test_ec_key();
+    auto const leaf_certificate_one = create_signed_test_certificate("mesh.example.local", root_certificate.get(), root_key.get(), leaf_key_one.get(), -3600L, (86400L * 90L));
 
-    std::string const custom_get = exchange_http_request(custom_cors_reactor, custom_cors_port, "GET /certificate-hashes HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    EXPECT_NE(custom_get.find("HTTP/1.1 200"), std::string::npos);
-    EXPECT_NE(custom_get.find("Access-Control-Allow-Origin: https://dashboard.example.com"), std::string::npos);
-    EXPECT_EQ(custom_get.find("Access-Control-Allow-Origin: *"), std::string::npos);
+    std::filesystem::path const certificate_path = (temp_directory / "fullchain.pem");
+    std::filesystem::path const private_key_path = (temp_directory / "privkey.pem");
+    write_text_file(certificate_path, (encode_certificate_to_pem(leaf_certificate_one.get()) + encode_certificate_to_pem(root_certificate.get())));
+    write_text_file(private_key_path, encode_private_key_to_pem(leaf_key_one.get()));
 
-    std::string const custom_options = exchange_http_request(custom_cors_reactor, custom_cors_port, "OPTIONS /certificate-hashes HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    EXPECT_NE(custom_options.find("HTTP/1.1 204"), std::string::npos);
-    EXPECT_NE(custom_options.find("Access-Control-Allow-Origin: https://dashboard.example.com"), std::string::npos);
-    custom_cors_reactor.destroy();
+    uint16_t const udp_port = allocate_free_loopback_udp_port();
+    YAML::Node const manager_yaml = YAML::Load("listen_port: " + std::to_string(udp_port) +
+                                               "\n"
+                                               "listen_address: \"127.0.0.1\"\n"
+                                               "prefer_shared_memory: false\n"
+                                               "tls_certificate_path: \"" +
+                                               certificate_path.string() +
+                                               "\"\n"
+                                               "tls_private_key_path: \"" +
+                                               private_key_path.string() + "\"\n");
+    TestCommunicationManager manager{Configuration(manager_yaml)};
 
-    uint16_t const disabled_cors_port = allocate_free_loopback_tcp_port();
-    NetworkReactor disabled_cors_reactor;
-    disabled_cors_reactor.initialize(0U, 128U, "127.0.0.1", disabled_cors_port, "127.0.0.1", "");
+    CertificateHashSnapshot const initial_snapshot = manager.certificate_hash();
+    EXPECT_FALSE(initial_snapshot.self_signed);
+    ASSERT_TRUE(initial_snapshot.hash.has_value());
+    EXPECT_EQ(manager.certificate_hash_json(), ("{\"self_signed\":false,\"hash\":\"" + encode_hash_base64(initial_snapshot.hash.value()) + "\"}"));
 
-    std::string const no_cors_get = exchange_http_request(disabled_cors_reactor, disabled_cors_port, "GET /certificate-hashes HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    EXPECT_NE(no_cors_get.find("HTTP/1.1 200"), std::string::npos);
-    EXPECT_EQ(no_cors_get.find("Access-Control-Allow-Origin:"), std::string::npos);
-    EXPECT_EQ(no_cors_get.find("Access-Control-Allow-Private-Network:"), std::string::npos);
+    auto const leaf_key_two = generate_test_ec_key();
+    auto const leaf_certificate_two = create_signed_test_certificate("mesh.example.local", root_certificate.get(), root_key.get(), leaf_key_two.get(), -3600L, (86400L * 90L));
+    write_text_file(certificate_path, (encode_certificate_to_pem(leaf_certificate_two.get()) + encode_certificate_to_pem(root_certificate.get())));
+    write_text_file(private_key_path, encode_private_key_to_pem(leaf_key_two.get()));
+    std::filesystem::last_write_time(certificate_path, (std::filesystem::last_write_time(certificate_path) + std::chrono::seconds(5)));
+    std::filesystem::last_write_time(private_key_path, (std::filesystem::last_write_time(private_key_path) + std::chrono::seconds(5)));
 
-    std::string const no_cors_options = exchange_http_request(disabled_cors_reactor, disabled_cors_port, "OPTIONS /certificate-hashes HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    EXPECT_NE(no_cors_options.find("HTTP/1.1 204"), std::string::npos);
-    EXPECT_EQ(no_cors_options.find("Access-Control-Allow-Origin:"), std::string::npos);
-    EXPECT_EQ(no_cors_options.find("Access-Control-Allow-Private-Network:"), std::string::npos);
+    manager.network_reactor().rotate_tls_certificate(std::chrono::steady_clock::now());
 
-    // Hold 16 idle concurrent TCP sockets open to trigger the per-vhost concurrency limit on the 17th connection.
-    std::vector<int> idle_sockets;
-    idle_sockets.reserve(16U);
-    for (std::size_t socket_index = 0U; socket_index < 16U; ++socket_index)
-    {
-        int const idle_socket = open_loopback_tcp_socket(disabled_cors_port);
-        ASSERT_GE(idle_socket, 0);
-        idle_sockets.push_back(idle_socket);
-        for (int service_pass = 0; service_pass < 5; ++service_pass)
-            (void)disabled_cors_reactor.service(5);
-    }
+    CertificateHashSnapshot const reloaded_snapshot = manager.certificate_hash();
+    EXPECT_FALSE(reloaded_snapshot.self_signed);
+    ASSERT_TRUE(reloaded_snapshot.hash.has_value());
+    EXPECT_NE(reloaded_snapshot.hash.value(), initial_snapshot.hash.value());
+    EXPECT_EQ(manager.certificate_hash_json(), ("{\"self_signed\":false,\"hash\":\"" + encode_hash_base64(reloaded_snapshot.hash.value()) + "\"}"));
 
-    int const seventeenth_socket = open_loopback_tcp_socket(disabled_cors_port);
-    ASSERT_GE(seventeenth_socket, 0);
-    std::string const seventeenth_request = "GET /certificate-hashes HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    std::string seventeenth_response;
-    bool seventeenth_closed_or_errored = false;
-    auto const reject_deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
-    while (std::chrono::steady_clock::now() < reject_deadline)
-    {
-        (void)disabled_cors_reactor.service(5);
-        (void)::send(seventeenth_socket, seventeenth_request.data(), seventeenth_request.size(), MSG_NOSIGNAL);
-
-        char read_buffer[256];
-        ssize_t const read_result = ::recv(seventeenth_socket, read_buffer, sizeof(read_buffer), 0);
-        if (read_result > 0)
-        {
-            seventeenth_response.append(read_buffer, static_cast<std::size_t>(read_result));
-        }
-        else if ((read_result == 0) || ((errno != EAGAIN) && (errno != EWOULDBLOCK) && (errno != EINPROGRESS)))
-        {
-            seventeenth_closed_or_errored = true;
-            break;
-        }
-    }
-    ::close(seventeenth_socket);
-    EXPECT_TRUE(seventeenth_closed_or_errored);
-    EXPECT_EQ(seventeenth_response.find("HTTP/1.1 200"), std::string::npos);
-
-    for (int const idle_socket : idle_sockets)
-        ::close(idle_socket);
-    for (int drain_pass = 0; drain_pass < 10; ++drain_pass)
-        (void)disabled_cors_reactor.service(5);
-
-    std::string const recovered_get = exchange_http_request(disabled_cors_reactor, disabled_cors_port, seventeenth_request);
-    EXPECT_NE(recovered_get.find("HTTP/1.1 200"), std::string::npos);
-
-    disabled_cors_reactor.destroy();
+    std::filesystem::remove_all(temp_directory);
 }

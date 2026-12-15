@@ -54,4 +54,18 @@ namespace sss::communication
         return this->m_manager->node_identifier_bytes();
     }
 
+    CertificateHashSnapshot Communication::certificate_hash() const
+    {
+        if (this->m_manager == nullptr)
+            return {};
+        return this->m_manager->certificate_hash();
+    }
+
+    std::string Communication::certificate_hash_json() const
+    {
+        if (this->m_manager == nullptr)
+            return std::string("{\"self_signed\":false,\"hash\":null}");
+        return this->m_manager->certificate_hash_json();
+    }
+
 } // namespace sss::communication

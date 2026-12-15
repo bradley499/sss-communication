@@ -824,18 +824,11 @@ namespace sss::communication
         return ((this->m_active_credentials->not_after_epoch_seconds > 0) && (static_cast<int64_t>(current_epoch_time) >= this->m_active_credentials->not_after_epoch_seconds));
     }
 
-    std::vector<CertificateSha256Hash> TransportLayerSecurityCertificate::active_certificate_hashes() const
+    std::optional<CertificateSha256Hash> TransportLayerSecurityCertificate::active_certificate_hash() const noexcept
     {
-        std::vector<CertificateSha256Hash> hashes;
         std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
-        if (this->m_active_credentials != nullptr)
-            hashes.push_back(this->m_active_credentials->sha256_hash);
-
-        if ((this->m_source_mode == CertificateSourceMode::SELF_SIGNED) && (this->m_staged_credentials != nullptr))
-        {
-            if (hashes.empty() || (hashes.front() != this->m_staged_credentials->sha256_hash))
-                hashes.push_back(this->m_staged_credentials->sha256_hash);
-        }
-        return hashes;
+        if (this->m_active_credentials == nullptr)
+            return std::nullopt;
+        return this->m_active_credentials->sha256_hash;
     }
 } // namespace sss::communication
