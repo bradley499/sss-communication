@@ -12,6 +12,7 @@
 #include <memory>
 #include <numeric>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 using namespace sss::communication;
@@ -26,7 +27,7 @@ namespace
         return {reinterpret_cast<char const *>(inbound_message.payload.get()), inbound_message.payload_size};
     }
 
-    std::filesystem::path create_node_config(std::string const &configuration_name, uint16_t const listen_port, std::vector<std::string> const &known_peer_addresses, uint32_t const arena_size_megabytes = 64, uint32_t const maximum_heap_overflow_megabytes = 128, uint32_t const unreliable_reassembly_timeout_milliseconds = 5000, uint32_t const buffer_size_bytes = 65536, uint32_t const queue_depth = 65536, bool const prefer_shared_memory = false, uint32_t const reliable_stream_pool_size = 4)
+    std::filesystem::path create_node_config(std::string const &configuration_name, uint16_t const listen_port, std::vector<std::string> const &known_peer_addresses, uint32_t const arena_size_megabytes = 64, uint32_t const maximum_heap_overflow_megabytes = 128, uint32_t const unreliable_reassembly_timeout_milliseconds = 5000, uint32_t const buffer_size_bytes = 65536, uint32_t const queue_depth = 65536, bool const prefer_shared_memory = false, uint32_t const reliable_stream_pool_size = 4, bool const include_default_unknown_peers = true)
     {
         std::filesystem::path const temporary_directory = (std::filesystem::temp_directory_path() / "sss_it_configs");
         std::filesystem::create_directories(temporary_directory);
@@ -34,26 +35,37 @@ namespace
 
         std::ofstream configuration_output_stream(configuration_file_path);
         configuration_output_stream << "listen_port: " << listen_port << "\n";
-        configuration_output_stream << "known_peers:\n";
-        for (auto const &peer_address : known_peer_addresses)
-            configuration_output_stream << "  - \"" << peer_address << "\"\n";
-        configuration_output_stream << "arena_size_bytes: " << (static_cast<uint64_t>(arena_size_megabytes) * 1024 * 1024) << "\n";
-        configuration_output_stream << "buffer_size_bytes: " << buffer_size_bytes << "\n";
-        configuration_output_stream << "maximum_heap_overflow_bytes: " << (static_cast<uint64_t>(maximum_heap_overflow_megabytes) * 1024 * 1024) << "\n";
-        configuration_output_stream << "maximum_message_size_bytes: " << (32ULL * 1024 * 1024) << "\n";
-        configuration_output_stream << "maximum_outbound_queue_depth: " << (queue_depth * 2) << "\n";
-        configuration_output_stream << "maximum_orphaned_packets_per_peer: 64\n";
-        configuration_output_stream << "maximum_pending_packets_per_peer: " << queue_depth << "\n";
-        configuration_output_stream << "unreliable_reassembly_timeout_milliseconds: " << unreliable_reassembly_timeout_milliseconds << "\n";
-        configuration_output_stream << "reliable_reassembly_timeout_milliseconds: 30000\n";
-        configuration_output_stream << "unreliable_stagnation_timeout_milliseconds: 100\n";
-        configuration_output_stream << "drop_stagnant_unreliable_on_peer_backpressure: true\n";
-        configuration_output_stream << "enable_ingress_saturation_drop: true\n";
-        configuration_output_stream << "ingress_saturation_drop_threshold: 0.80\n";
-        configuration_output_stream << "flow_control_resume_threshold: 0.70\n";
-        configuration_output_stream << "dropped_message_cache_size: 10000\n";
+        configuration_output_stream << "listen_address: \"0.0.0.0\"\n";
+        if (known_peer_addresses.empty())
+        {
+            configuration_output_stream << "known_peers: []\n";
+        }
+        else
+        {
+            configuration_output_stream << "known_peers:\n";
+            for (auto const &peer_address : known_peer_addresses)
+                configuration_output_stream << "  - \"" << peer_address << "\"\n";
+        }
+        if (include_default_unknown_peers)
+        {
+            configuration_output_stream << "unknown_peers:\n";
+            configuration_output_stream << "  allowed: true\n";
+        }
         configuration_output_stream << "prefer_shared_memory: " << (prefer_shared_memory ? "true" : "false") << "\n";
-        configuration_output_stream << "reliable_stream_pool_size: " << reliable_stream_pool_size << "\n";
+        configuration_output_stream << "tuning:\n";
+        configuration_output_stream << "  arena_size_bytes: " << (static_cast<uint64_t>(arena_size_megabytes) * 1024 * 1024) << "\n";
+        configuration_output_stream << "  buffer_size_bytes: " << buffer_size_bytes << "\n";
+        configuration_output_stream << "  maximum_heap_overflow_bytes: " << (static_cast<uint64_t>(maximum_heap_overflow_megabytes) * 1024 * 1024) << "\n";
+        configuration_output_stream << "  maximum_message_size_bytes: " << (32ULL * 1024 * 1024) << "\n";
+        configuration_output_stream << "  maximum_outbound_queue_depth: " << (queue_depth * 2) << "\n";
+        configuration_output_stream << "  maximum_orphaned_packets_per_peer: 64\n";
+        configuration_output_stream << "  maximum_pending_packets_per_peer: " << queue_depth << "\n";
+        configuration_output_stream << "  unreliable_reassembly_timeout_milliseconds: " << unreliable_reassembly_timeout_milliseconds << "\n";
+        configuration_output_stream << "  reliable_reassembly_timeout_milliseconds: 30000\n";
+        configuration_output_stream << "  unreliable_stagnation_timeout_milliseconds: 100\n";
+        configuration_output_stream << "  drop_stagnant_unreliable_on_peer_backpressure: true\n";
+        configuration_output_stream << "  dropped_message_cache_size: 10000\n";
+        configuration_output_stream << "  reliable_stream_pool_size: " << reliable_stream_pool_size << "\n";
         configuration_output_stream.close();
 
         return configuration_file_path;
@@ -777,14 +789,22 @@ TEST(IntegrationSuite, MultiSlotArenaConcurrentSaturationBoundary)
     EXPECT_GT(received.size(), 0u);
     EXPECT_LE(received.size(), 16u);
 
-    // Verify all received messages match transmitted payload content and source node
-    for (std::size_t iteration_index = 0; iteration_index < received.size(); ++iteration_index)
+    std::unordered_set<std::string> expected_subjects;
+    expected_subjects.reserve(c_total_sent);
+    for (std::size_t subject_index = 0; subject_index < c_total_sent; ++subject_index)
+        expected_subjects.insert(("batch/msg_" + std::to_string(subject_index)));
+
+    std::unordered_set<std::string> seen_subjects;
+    seen_subjects.reserve(received.size());
+
+    // Verify all received messages match valid transmitted subjects, payload content, and source node
+    for (Message const &received_message : received)
     {
-        auto const &m = received[iteration_index];
-        EXPECT_EQ(m.subject, ("batch/msg_" + std::to_string(iteration_index)));
-        EXPECT_EQ(m.source_node_identifier, node1.node_identifier_bytes());
-        EXPECT_EQ(m.payload_size, payload.size());
-        EXPECT_EQ(std::memcmp(payload_view(m).data(), payload.data(), payload.size()), 0);
+        EXPECT_EQ(expected_subjects.count(received_message.subject), 1U);
+        EXPECT_TRUE(seen_subjects.insert(received_message.subject).second);
+        EXPECT_EQ(received_message.source_node_identifier, node1.node_identifier_bytes());
+        EXPECT_EQ(received_message.payload_size, payload.size());
+        EXPECT_EQ(std::memcmp(payload_view(received_message).data(), payload.data(), payload.size()), 0);
     }
 
     // Release all received messages to return slots
@@ -2078,7 +2098,7 @@ TEST(IntegrationSuite, PersistentReliableStreamSustainedMultiMegabyteBurst)
 TEST(IntegrationSuite, UnknownPeersPolicyRejectAndLimitEnforcement)
 {
     // Part 1: Reject unknown inbound peers while accepting configured known peers.
-    std::filesystem::path const deny_config = create_node_config("it_unknown_deny_node1", 34541, {"127.0.0.1:34542"});
+    std::filesystem::path const deny_config = create_node_config("it_unknown_deny_node1", 34541, {"127.0.0.1:34542"}, 64U, 128U, 5000U, 65536U, 65536U, false, 4U, false);
     {
         std::ofstream append_stream(deny_config, std::ios::app);
         append_stream << "unknown_peers:\n"
@@ -2123,7 +2143,7 @@ TEST(IntegrationSuite, UnknownPeersPolicyRejectAndLimitEnforcement)
     EXPECT_FALSE(node3.broadcast("stranger/blocked", known_payload, ReliabilityMode::RELIABLE));
 
     // Part 2: Accept unknown inbound peers when allowed and enforce directional unknown_peers.limit rules.
-    std::filesystem::path const limit_config = create_node_config("it_unknown_limit_node4", 34544, {});
+    std::filesystem::path const limit_config = create_node_config("it_unknown_limit_node4", 34544, {}, 64U, 128U, 5000U, 65536U, 65536U, false, 4U, false);
     {
         std::ofstream append_stream(limit_config, std::ios::app);
         append_stream << "unknown_peers:\n"

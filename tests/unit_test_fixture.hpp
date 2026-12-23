@@ -83,27 +83,35 @@ inline std::filesystem::path create_test_configuration(std::string const &filena
 
     std::ofstream configuration_file(configuration_path);
     configuration_file << "listen_port: " << port << "\n";
-    configuration_file << "known_peers:\n";
-    for (PeerEndpoint const &peer_endpoint : known_peers)
+    configuration_file << "listen_address: \"0.0.0.0\"\n";
+    if (known_peers.empty())
     {
-        configuration_file << "  - hostname: \"" << peer_endpoint.hostname() << "\"\n";
-        configuration_file << "    port: " << peer_endpoint.port() << "\n";
+        configuration_file << "known_peers: []\n";
     }
-    configuration_file << "arena_size_bytes: " << (static_cast<uint64_t>(arena_megabytes) * 1024ULL * 1024ULL) << "\n";
-    configuration_file << "buffer_size_bytes: " << buffer_size_bytes << "\n";
-    configuration_file << "maximum_heap_overflow_bytes: " << (static_cast<uint64_t>(heap_megabytes) * 1024ULL * 1024ULL) << "\n";
-    configuration_file << "maximum_message_size_bytes: " << (32ULL * 1024ULL * 1024ULL) << "\n";
-    configuration_file << "maximum_outbound_queue_depth: " << outbound_queue_depth << "\n";
-    configuration_file << "maximum_orphaned_packets_per_peer: 64\n";
-    configuration_file << "maximum_pending_packets_per_peer: 1024\n";
-    configuration_file << "unreliable_reassembly_timeout_milliseconds: 50\n";
-    configuration_file << "reliable_reassembly_timeout_milliseconds: 30000\n";
-    configuration_file << "unreliable_stagnation_timeout_milliseconds: 100\n";
-    configuration_file << "drop_stagnant_unreliable_on_peer_backpressure: true\n";
-    configuration_file << "enable_ingress_saturation_drop: true\n";
-    configuration_file << "ingress_saturation_drop_threshold: 0.80\n";
-    configuration_file << "flow_control_resume_threshold: 0.70\n";
-    configuration_file << "dropped_message_cache_size: 10000\n";
+    else
+    {
+        configuration_file << "known_peers:\n";
+        for (PeerEndpoint const &peer_endpoint : known_peers)
+        {
+            configuration_file << "  - hostname: \"" << peer_endpoint.hostname() << "\"\n";
+            configuration_file << "    port: " << peer_endpoint.port() << "\n";
+        }
+    }
+    configuration_file << "unknown_peers:\n";
+    configuration_file << "  allowed: true\n";
+    configuration_file << "tuning:\n";
+    configuration_file << "  arena_size_bytes: " << (static_cast<uint64_t>(arena_megabytes) * 1024ULL * 1024ULL) << "\n";
+    configuration_file << "  buffer_size_bytes: " << buffer_size_bytes << "\n";
+    configuration_file << "  maximum_heap_overflow_bytes: " << (static_cast<uint64_t>(heap_megabytes) * 1024ULL * 1024ULL) << "\n";
+    configuration_file << "  maximum_message_size_bytes: " << (32ULL * 1024ULL * 1024ULL) << "\n";
+    configuration_file << "  maximum_outbound_queue_depth: " << outbound_queue_depth << "\n";
+    configuration_file << "  maximum_orphaned_packets_per_peer: 64\n";
+    configuration_file << "  maximum_pending_packets_per_peer: 1024\n";
+    configuration_file << "  unreliable_reassembly_timeout_milliseconds: 50\n";
+    configuration_file << "  reliable_reassembly_timeout_milliseconds: 30000\n";
+    configuration_file << "  unreliable_stagnation_timeout_milliseconds: 100\n";
+    configuration_file << "  drop_stagnant_unreliable_on_peer_backpressure: true\n";
+    configuration_file << "  dropped_message_cache_size: 10000\n";
     configuration_file.close();
 
     return configuration_path;

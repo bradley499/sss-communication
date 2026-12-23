@@ -442,6 +442,9 @@ TEST(ReactorAndTlsSuite, NetworkReactorAndCommunicationManagerShutDownWithoutThr
     YAML::Node manager_yaml = YAML::Load("listen_port: " + std::to_string(udp_port) +
                                          "\n"
                                          "listen_address: \"127.0.0.1\"\n"
+                                         "known_peers: []\n"
+                                         "unknown_peers:\n"
+                                         "  allowed: true\n"
                                          "prefer_shared_memory: false\n"
                                          "tls_certificate_path: \"" +
                                          certificate_path.string() +
@@ -492,7 +495,7 @@ TEST(ReactorAndTlsSuite, CommunicationCertificateHashSelfSignedAndRotation)
 
     uint16_t const udp_port = allocate_free_loopback_udp_port();
     std::filesystem::path const configuration_path = (temp_directory / "config.yaml");
-    write_text_file(configuration_path, ("communication:\n  listen_port: " + std::to_string(udp_port) + "\n  listen_address: \"127.0.0.1\"\n  prefer_shared_memory: false\n"));
+    write_text_file(configuration_path, ("communication:\n  listen_port: " + std::to_string(udp_port) + "\n  listen_address: \"127.0.0.1\"\n  known_peers: []\n  unknown_peers:\n    allowed: true\n  prefer_shared_memory: false\n"));
 
     {
         Communication communication(configuration_path);
@@ -506,7 +509,7 @@ TEST(ReactorAndTlsSuite, CommunicationCertificateHashSelfSignedAndRotation)
     }
 
     uint16_t const rotation_udp_port = allocate_free_loopback_udp_port();
-    YAML::Node const manager_yaml = YAML::Load("listen_port: " + std::to_string(rotation_udp_port) + "\nlisten_address: \"127.0.0.1\"\nprefer_shared_memory: false\n");
+    YAML::Node const manager_yaml = YAML::Load("listen_port: " + std::to_string(rotation_udp_port) + "\nlisten_address: \"127.0.0.1\"\nknown_peers: []\nunknown_peers:\n  allowed: true\nprefer_shared_memory: false\n");
     TestCommunicationManager manager{Configuration(manager_yaml)};
 
     CertificateHashSnapshot const initial_snapshot = manager.certificate_hash();
@@ -548,6 +551,9 @@ TEST(ReactorAndTlsSuite, CommunicationManagerCertificateHashFileBackedReloadAndE
     YAML::Node const manager_yaml = YAML::Load("listen_port: " + std::to_string(udp_port) +
                                                "\n"
                                                "listen_address: \"127.0.0.1\"\n"
+                                               "known_peers: []\n"
+                                               "unknown_peers:\n"
+                                               "  allowed: true\n"
                                                "prefer_shared_memory: false\n"
                                                "tls_certificate_path: \"" +
                                                certificate_path.string() +

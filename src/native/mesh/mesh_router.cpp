@@ -818,7 +818,7 @@ namespace sss::communication
     void MeshRouter::resume_flow_controlled_streams()
     {
         double const current_saturation = this->m_context.mesh_core().core().arena_saturation_ratio();
-        double const resume_threshold = this->m_context.configuration().flow_control_resume_threshold();
+        double const resume_threshold = Configuration::FLOW_CONTROL_RESUME_THRESHOLD;
         if (current_saturation > resume_threshold)
             return;
 

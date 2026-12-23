@@ -71,9 +71,13 @@ TEST(MeshIngressAndBackpressureSuite, IncomingSubjectFilteringAndStrictPassingBu
     {
         std::ofstream yaml_stream(config_path, std::ios::trunc);
         yaml_stream << "listen_port: 35502\n"
-                    << "buffer_size_bytes: 1024\n"
+                    << "listen_address: \"0.0.0.0\"\n"
                     << "prefer_shared_memory: false\n"
-                    << "known_peers: []\n";
+                    << "known_peers: []\n"
+                    << "unknown_peers:\n"
+                    << "  allowed: true\n"
+                    << "tuning:\n"
+                    << "  buffer_size_bytes: 1024\n";
     }
     TestCommunicationManager manager(config_path);
 

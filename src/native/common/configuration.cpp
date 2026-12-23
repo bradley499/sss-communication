@@ -4,8 +4,8 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <arpa/inet.h>
-#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -57,6 +57,29 @@ namespace sss::communication
                 }
             }
             return default_value;
+        }
+
+        /**
+         * @brief Read a required configuration field from a YAML mapping node.
+         * @tparam FieldType Type to convert the YAML scalar or structure into.
+         * @param node The parent YAML node.
+         * @param key The required property key name.
+         * @returns Extracted field value.
+         * @throws std::invalid_argument If the key is missing, null, or fails type conversion.
+         */
+        template <typename FieldType> FieldType read_required_field(YAML::Node const &node, std::string const &key)
+        {
+            if (!node || !node.IsMap() || !node[key] || node[key].IsNull())
+                throw std::invalid_argument("Missing required configuration key '" + key + "'");
+
+            try
+            {
+                return node[key].as<FieldType>();
+            }
+            catch (YAML::Exception const &exception)
+            {
+                throw std::invalid_argument("Invalid configuration value for key '" + key + "': " + std::string(exception.what()));
+            }
         }
 
         /**
@@ -210,104 +233,94 @@ namespace sss::communication
         }
 
         /**
-         * @brief Extract list of known peer endpoints from YAML sequence.
+         * @brief Extract list of known peer endpoints from required YAML sequence.
          * @param node The parent YAML node.
          * @returns Vector of peer endpoint structures.
+         * @throws std::invalid_argument If known_peers is missing, null, or malformed.
          */
         std::vector<PeerEndpoint> read_known_peers(YAML::Node const &node)
         {
+            if (!node || !node.IsMap() || !node["known_peers"] || node["known_peers"].IsNull() || !node["known_peers"].IsSequence())
+                throw std::invalid_argument("known_peers is required and must be a sequence (use [] for an empty list)");
+
             std::vector<PeerEndpoint> peers;
-            if (node["known_peers"] && !node["known_peers"].IsNull())
+            for (YAML::Node const &item : node["known_peers"])
             {
-                if (!node["known_peers"].IsSequence())
-                    throw std::invalid_argument("known_peers must be a sequence of peer mappings");
-
-                for (YAML::Node const &item : node["known_peers"])
+                if (item.IsScalar())
                 {
-                    if (item.IsScalar())
-                    {
-                        std::string const address_string = item.as<std::string>();
-                        std::size_t const colon_position = address_string.find(':');
-                        if (colon_position == std::string::npos)
-                            throw std::invalid_argument("Scalar peer in known_peers must be in format 'hostname:port': " + address_string);
-                        PeerEndpoint endpoint(address_string);
-                        if (endpoint.port() == 0)
-                            throw std::invalid_argument("Scalar peer in known_peers must be in format 'hostname:port': " + address_string);
-
-                        if (is_duplicate_peer_endpoint(peers, endpoint))
-                            throw std::invalid_argument("Duplicate peer endpoint in known_peers: " + endpoint.hostname() + ":" + std::to_string(endpoint.port()));
-
-                        peers.push_back(std::move(endpoint));
-                        continue;
-                    }
-
-                    if (!item.IsMap())
-                        throw std::invalid_argument("Each entry in known_peers must be a mapping with 'hostname' and 'port'");
-
-                    for (auto const &entry : item)
-                    {
-                        std::string const key = entry.first.as<std::string>();
-                        if ((key != "hostname") && (key != "port") && (key != "limit"))
-                            throw std::invalid_argument("Unknown key in known_peers entry: " + key + " (expected 'hostname', 'port', or 'limit')");
-                    }
-
-                    if (!item["hostname"] || !item["port"])
-                        throw std::invalid_argument("Each entry in known_peers must specify both 'hostname' and 'port'");
-
-                    if (!item["hostname"].IsScalar() || !item["port"].IsScalar())
-                        throw std::invalid_argument("hostname and port in known_peers must be scalar values");
-
-                    std::string const peer_hostname = item["hostname"].as<std::string>();
-                    uint16_t peer_port = 0;
-                    try
-                    {
-                        peer_port = item["port"].as<uint16_t>();
-                    }
-                    catch (YAML::Exception const &exception)
-                    {
-                        throw std::invalid_argument("Invalid port in known_peers entry: " + std::string(exception.what()));
-                    }
-
-                    if (peer_hostname.empty())
-                        throw std::invalid_argument("Peer hostname cannot be empty");
-                    if (peer_port == 0)
-                        throw std::invalid_argument("Peer port must be non-zero");
-
-                    PeerLimit limit{};
-                    if (item["limit"])
-                        limit = read_peer_limit(item["limit"]);
-
-                    PeerEndpoint endpoint(peer_hostname, peer_port, std::move(limit));
+                    std::string const address_string = item.as<std::string>();
+                    std::size_t const colon_position = address_string.find(':');
+                    if (colon_position == std::string::npos)
+                        throw std::invalid_argument("Scalar peer in known_peers must be in format 'hostname:port': " + address_string);
+                    PeerEndpoint endpoint(address_string);
+                    if (endpoint.port() == 0)
+                        throw std::invalid_argument("Scalar peer in known_peers must be in format 'hostname:port': " + address_string);
 
                     if (is_duplicate_peer_endpoint(peers, endpoint))
                         throw std::invalid_argument("Duplicate peer endpoint in known_peers: " + endpoint.hostname() + ":" + std::to_string(endpoint.port()));
 
                     peers.push_back(std::move(endpoint));
+                    continue;
                 }
+
+                if (!item.IsMap())
+                    throw std::invalid_argument("Each entry in known_peers must be a mapping with 'hostname' and 'port'");
+
+                for (auto const &entry : item)
+                {
+                    std::string const key = entry.first.as<std::string>();
+                    if ((key != "hostname") && (key != "port") && (key != "limit"))
+                        throw std::invalid_argument("Unknown key in known_peers entry: " + key + " (expected 'hostname', 'port', or 'limit')");
+                }
+
+                if (!item["hostname"] || !item["port"])
+                    throw std::invalid_argument("Each entry in known_peers must specify both 'hostname' and 'port'");
+
+                if (!item["hostname"].IsScalar() || !item["port"].IsScalar())
+                    throw std::invalid_argument("hostname and port in known_peers must be scalar values");
+
+                std::string const peer_hostname = item["hostname"].as<std::string>();
+                uint16_t peer_port = 0;
+                try
+                {
+                    peer_port = item["port"].as<uint16_t>();
+                }
+                catch (YAML::Exception const &exception)
+                {
+                    throw std::invalid_argument("Invalid port in known_peers entry: " + std::string(exception.what()));
+                }
+
+                if (peer_hostname.empty())
+                    throw std::invalid_argument("Peer hostname cannot be empty");
+                if (peer_port == 0)
+                    throw std::invalid_argument("Peer port must be non-zero");
+
+                PeerLimit limit{};
+                if (item["limit"])
+                    limit = read_peer_limit(item["limit"]);
+
+                PeerEndpoint endpoint(peer_hostname, peer_port, std::move(limit));
+
+                if (is_duplicate_peer_endpoint(peers, endpoint))
+                    throw std::invalid_argument("Duplicate peer endpoint in known_peers: " + endpoint.hostname() + ":" + std::to_string(endpoint.port()));
+
+                peers.push_back(std::move(endpoint));
             }
             return peers;
         }
 
         /**
-         * @brief Default flag permitting incoming connections from peers absent from known_peers.
-         */
-        constexpr bool DEFAULT_ALLOW_UNKNOWN_PEERS = true;
-
-        /**
-         * @brief Validate and return the optional unknown_peers YAML mapping node.
+         * @brief Validate and return the required unknown_peers YAML mapping node.
          * @param node The parent configuration YAML node.
-         * @returns Validated unknown_peers mapping node, or an empty node if absent or null.
-         * @throws std::invalid_argument If unknown_peers is not a mapping or contains unsupported keys.
+         * @returns Validated unknown_peers mapping node.
+         * @throws std::invalid_argument If unknown_peers is missing, null, not a mapping, or contains unsupported keys.
          */
         YAML::Node validate_unknown_peers_mapping(YAML::Node const &node)
         {
-            if (!node["unknown_peers"] || node["unknown_peers"].IsNull())
-                return YAML::Node{};
+            if (!node || !node.IsMap() || !node["unknown_peers"] || node["unknown_peers"].IsNull() || !node["unknown_peers"].IsMap())
+                throw std::invalid_argument("unknown_peers is required and must be a mapping containing 'allowed'");
 
             YAML::Node const unknown_node = node["unknown_peers"];
-            if (!unknown_node.IsMap())
-                throw std::invalid_argument("unknown_peers must be a mapping with 'allowed' or 'limit'");
-
             for (auto const &entry : unknown_node)
             {
                 std::string const key = entry.first.as<std::string>();
@@ -319,19 +332,16 @@ namespace sss::communication
         }
 
         /**
-         * @brief Extract the allowed boolean flag from the optional unknown_peers configuration block.
+         * @brief Extract the required allowed boolean flag from the unknown_peers configuration block.
          * @param node The parent configuration YAML node.
          * @returns True if unknown peers are allowed, false otherwise.
-         * @throws std::invalid_argument If unknown_peers or its allowed field is malformed.
+         * @throws std::invalid_argument If unknown_peers or its allowed field is missing or malformed.
          */
         bool read_unknown_peers_allowed(YAML::Node const &node)
         {
             YAML::Node const unknown_node = validate_unknown_peers_mapping(node);
-            if (!unknown_node || !unknown_node["allowed"] || unknown_node["allowed"].IsNull())
-                return DEFAULT_ALLOW_UNKNOWN_PEERS;
-
-            if (!unknown_node["allowed"].IsScalar())
-                throw std::invalid_argument("unknown_peers.allowed must be a boolean scalar");
+            if (!unknown_node["allowed"] || unknown_node["allowed"].IsNull() || !unknown_node["allowed"].IsScalar())
+                throw std::invalid_argument("unknown_peers.allowed is required and must be a boolean scalar");
 
             try
             {
@@ -344,7 +354,7 @@ namespace sss::communication
         }
 
         /**
-         * @brief Extract directional subject limits from the optional unknown_peers configuration block.
+         * @brief Extract directional subject limits from the unknown_peers configuration block.
          * @param node The parent configuration YAML node.
          * @returns Parsed PeerLimit for unknown peers, or default permissive limits if omitted.
          * @throws std::invalid_argument If unknown_peers or its limit mapping is malformed.
@@ -352,42 +362,51 @@ namespace sss::communication
         PeerLimit read_unknown_peers_limit(YAML::Node const &node)
         {
             YAML::Node const unknown_node = validate_unknown_peers_mapping(node);
-            if (!unknown_node || !unknown_node["limit"] || unknown_node["limit"].IsNull())
+            if (!unknown_node["limit"] || unknown_node["limit"].IsNull())
                 return PeerLimit{};
 
             return read_peer_limit(unknown_node["limit"]);
         }
 
         /**
+         * @brief Validate and return the optional tuning YAML mapping node.
+         * @param node The resolved configuration YAML node.
+         * @returns Validated tuning mapping node, or an empty node if absent or null.
+         * @throws std::invalid_argument If tuning is present and not a YAML mapping.
+         */
+        YAML::Node validate_tuning_mapping(YAML::Node const &node)
+        {
+            if (!node || !node.IsMap() || !node["tuning"] || node["tuning"].IsNull())
+                return YAML::Node{};
+
+            YAML::Node const tuning_node = node["tuning"];
+            if (!tuning_node.IsMap())
+                throw std::invalid_argument("tuning must be a YAML mapping");
+
+            return tuning_node;
+        }
+
+        /**
          * @brief Resolve the configuration YAML node, extracting optional communication root mapping.
          * @param node The input parsed YAML node.
          * @returns The resolved configuration node.
-         * @throws std::invalid_argument If the node or communication section is not a mapping.
+         * @throws std::invalid_argument If the node or communication section is missing, null, or not a mapping.
          */
         YAML::Node resolve_configuration_node(YAML::Node const &node)
         {
-            if (!node || node.IsNull())
-                return node;
-            if (!node.IsMap())
+            if (!node || node.IsNull() || !node.IsMap())
                 throw std::invalid_argument("Configuration root must be a YAML mapping");
 
             if (node["communication"])
             {
                 YAML::Node const communication_node = node["communication"];
-                if (!communication_node || communication_node.IsNull())
-                    return communication_node;
-                if (!communication_node.IsMap())
+                if (!communication_node || communication_node.IsNull() || !communication_node.IsMap())
                     throw std::invalid_argument("'communication' configuration section must be a YAML mapping");
                 return communication_node;
             }
 
             return node;
         }
-
-        /**
-         * @brief Default UDP listening port for incoming connections.
-         */
-        constexpr uint16_t DEFAULT_LISTEN_PORT = 4433;
 
         /**
          * @brief Default static memory arena capacity in bytes (64 MB).
@@ -460,21 +479,6 @@ namespace sss::communication
         constexpr bool DEFAULT_DROP_STAGNANT_UNRELIABLE_ON_PEER_BACKPRESSURE = true;
 
         /**
-         * @brief Default flag enabling dropping of unassociated ingress chunks during arena saturation.
-         */
-        constexpr bool DEFAULT_ENABLE_INGRESS_SATURATION_DROP = true;
-
-        /**
-         * @brief Default memory saturation fraction above which unassociated ingress chunks are dropped.
-         */
-        constexpr double DEFAULT_INGRESS_SATURATION_DROP_THRESHOLD = 0.80;
-
-        /**
-         * @brief Default memory saturation fraction below which throttled ingress streams resume.
-         */
-        constexpr double DEFAULT_FLOW_CONTROL_RESUME_THRESHOLD = 0.70;
-
-        /**
          * @brief Default capacity of the cache tracking recently dropped message sequences.
          */
         constexpr uint32_t DEFAULT_DROPPED_MESSAGE_CACHE_SIZE = 10000;
@@ -503,11 +507,6 @@ namespace sss::communication
          * @brief Default timeout in milliseconds before an unacknowledged shared memory lease expires.
          */
         constexpr uint32_t DEFAULT_SHARED_MEMORY_LEASE_TIMEOUT_MILLISECONDS = 30000;
-
-        /**
-         * @brief Default host network IPv4 address bound for incoming WebTransport connections.
-         */
-        constexpr char const *DEFAULT_LISTEN_ADDRESS = "0.0.0.0";
 
         /**
          * @brief Default maximum number of message sequence entries retained in the deduplication cache.
@@ -548,6 +547,74 @@ namespace sss::communication
          * @brief Default preallocated capacity for stream frame decoder buffers.
          */
         constexpr uint32_t DEFAULT_STREAM_DECODER_BUFFER_CAPACITY = 64;
+
+        /**
+         * @brief Clamp an unsigned 64-bit value into the uint32_t range.
+         * @param value Unsigned 64-bit input value.
+         * @returns Clamped uint32_t value.
+         */
+        [[nodiscard]] uint32_t clamp_to_uint32(uint64_t const value) noexcept
+        {
+            uint64_t const maximum_uint32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+            return static_cast<uint32_t>(std::min<uint64_t>(value, maximum_uint32));
+        }
+
+        /**
+         * @brief Compute the default per-peer pending packet limit when omitted from YAML.
+         * @param maximum_message_size_bytes Configured maximum logical message payload size in bytes.
+         * @param buffer_size_bytes Configured fixed memory slot size in bytes.
+         * @returns Default maximum pending packets per peer.
+         */
+        [[nodiscard]] uint32_t compute_default_maximum_pending_packets_per_peer(uint64_t const maximum_message_size_bytes, uint32_t const buffer_size_bytes) noexcept
+        {
+            if (buffer_size_bytes == 0U)
+                return DEFAULT_MAXIMUM_PENDING_PACKETS_PER_PEER;
+
+            uint64_t const slot_size = static_cast<uint64_t>(buffer_size_bytes);
+            uint64_t const chunks_per_maximum_message = ((maximum_message_size_bytes / slot_size) + (((maximum_message_size_bytes % slot_size) != 0ULL) ? 1ULL : 0ULL));
+            uint64_t const two_message_budget = ((chunks_per_maximum_message > (std::numeric_limits<uint64_t>::max() / 2ULL)) ? std::numeric_limits<uint64_t>::max() : (chunks_per_maximum_message * 2ULL));
+            return clamp_to_uint32(std::max<uint64_t>(static_cast<uint64_t>(DEFAULT_MAXIMUM_PENDING_PACKETS_PER_PEER), two_message_budget));
+        }
+
+        /**
+         * @brief Compute the default unreliable stagnation timeout when omitted from YAML.
+         * @param unreliable_reassembly_timeout_milliseconds Configured unreliable reassembly timeout in milliseconds.
+         * @returns Default unreliable stagnation timeout in milliseconds.
+         */
+        [[nodiscard]] uint32_t compute_default_unreliable_stagnation_timeout_milliseconds(uint32_t const unreliable_reassembly_timeout_milliseconds) noexcept
+        {
+            uint64_t const doubled_reassembly_timeout = (static_cast<uint64_t>(unreliable_reassembly_timeout_milliseconds) * 2ULL);
+            return clamp_to_uint32(std::max<uint64_t>(static_cast<uint64_t>(DEFAULT_UNRELIABLE_STAGNATION_TIMEOUT_MILLISECONDS), doubled_reassembly_timeout));
+        }
+
+        /**
+         * @brief Compute the default message descriptor pool capacity when omitted from YAML.
+         * @param arena_size_bytes Configured static memory arena capacity in bytes.
+         * @param buffer_size_bytes Configured fixed memory slot size in bytes.
+         * @returns Default message descriptor pool capacity.
+         */
+        [[nodiscard]] uint32_t compute_default_message_descriptor_pool_capacity(uint64_t const arena_size_bytes, uint32_t const buffer_size_bytes) noexcept
+        {
+            if (buffer_size_bytes == 0U)
+                return DEFAULT_MESSAGE_DESCRIPTOR_POOL_CAPACITY;
+
+            uint64_t const arena_slot_count = (arena_size_bytes / static_cast<uint64_t>(buffer_size_bytes));
+            return clamp_to_uint32(std::max<uint64_t>(static_cast<uint64_t>(DEFAULT_MESSAGE_DESCRIPTOR_POOL_CAPACITY), arena_slot_count));
+        }
+
+        /**
+         * @brief Compute the default stream decoder buffer capacity when omitted from YAML.
+         * @param known_peer_count Number of configured known peers.
+         * @param reliable_stream_pool_size Configured reliable stream pool size per peer.
+         * @returns Default stream decoder buffer capacity.
+         */
+        [[nodiscard]] uint32_t compute_default_stream_decoder_buffer_capacity(std::size_t const known_peer_count, uint32_t const reliable_stream_pool_size) noexcept
+        {
+            uint64_t const peer_count = static_cast<uint64_t>(known_peer_count);
+            uint64_t const streams_per_peer = (static_cast<uint64_t>(reliable_stream_pool_size) + 1ULL);
+            uint64_t const scaled_capacity = ((peer_count > (std::numeric_limits<uint64_t>::max() / streams_per_peer)) ? std::numeric_limits<uint64_t>::max() : (peer_count * streams_per_peer));
+            return clamp_to_uint32(std::max<uint64_t>(static_cast<uint64_t>(DEFAULT_STREAM_DECODER_BUFFER_CAPACITY), scaled_capacity));
+        }
     } // namespace
 
     Configuration::Configuration(YAML::Node const &node)
@@ -555,40 +622,42 @@ namespace sss::communication
     {
     }
 
-    Configuration::Configuration(YAML::Node const &node, bool const /* is_resolved */)
-        : m_listen_port(read_field<uint16_t>(node, "listen_port", DEFAULT_LISTEN_PORT)),
+    Configuration::Configuration(YAML::Node const &node, bool const is_resolved)
+        : Configuration((is_resolved ? node : resolve_configuration_node(node)), validate_tuning_mapping((is_resolved ? node : resolve_configuration_node(node))))
+    {
+    }
+
+    Configuration::Configuration(YAML::Node const &node, YAML::Node const &tuning_node)
+        : m_listen_port(read_required_field<uint16_t>(node, "listen_port")),
           m_known_peers(read_known_peers(node)),
           m_allow_unknown_peers(read_unknown_peers_allowed(node)),
           m_unknown_peer_limit(read_unknown_peers_limit(node)),
-          m_arena_size_bytes(read_field<uint64_t>(node, "arena_size_bytes", DEFAULT_ARENA_SIZE_BYTES)),
-          m_buffer_size_bytes(read_field<uint32_t>(node, "buffer_size_bytes", DEFAULT_BUFFER_SIZE_BYTES)),
-          m_maximum_heap_overflow_bytes(read_field<uint64_t>(node, "maximum_heap_overflow_bytes", DEFAULT_MAXIMUM_HEAP_OVERFLOW_BYTES)),
-          m_maximum_message_size_bytes(read_field<uint64_t>(node, "maximum_message_size_bytes", DEFAULT_MAXIMUM_MESSAGE_SIZE_BYTES)),
-          m_maximum_outbound_queue_depth(read_field<uint32_t>(node, "maximum_outbound_queue_depth", DEFAULT_MAXIMUM_OUTBOUND_QUEUE_DEPTH)),
-          m_maximum_orphaned_packets_per_peer(read_field<uint32_t>(node, "maximum_orphaned_packets_per_peer", DEFAULT_MAXIMUM_ORPHANED_PACKETS_PER_PEER)),
-          m_maximum_pending_packets_per_peer(read_field<uint32_t>(node, "maximum_pending_packets_per_peer", DEFAULT_MAXIMUM_PENDING_PACKETS_PER_PEER)),
-          m_maximum_inbound_backpressure_queue_size(read_field<uint32_t>(node, "maximum_inbound_backpressure_queue_size", DEFAULT_MAXIMUM_INBOUND_BACKPRESSURE_QUEUE_SIZE)),
-          m_unreliable_reassembly_timeout_milliseconds(read_field<uint32_t>(node, "unreliable_reassembly_timeout_milliseconds", DEFAULT_UNRELIABLE_REASSEMBLY_TIMEOUT_MILLISECONDS)),
-          m_reliable_reassembly_timeout_milliseconds(read_field<uint32_t>(node, "reliable_reassembly_timeout_milliseconds", DEFAULT_RELIABLE_REASSEMBLY_TIMEOUT_MILLISECONDS)),
-          m_unreliable_stagnation_timeout_milliseconds(read_field<uint32_t>(node, "unreliable_stagnation_timeout_milliseconds", DEFAULT_UNRELIABLE_STAGNATION_TIMEOUT_MILLISECONDS)),
-          m_handshake_timeout_seconds(read_field<uint32_t>(node, "handshake_timeout_seconds", DEFAULT_HANDSHAKE_TIMEOUT_SECONDS)),
-          m_drop_stagnant_unreliable_on_peer_backpressure(read_field<bool>(node, "drop_stagnant_unreliable_on_peer_backpressure", DEFAULT_DROP_STAGNANT_UNRELIABLE_ON_PEER_BACKPRESSURE)),
-          m_enable_ingress_saturation_drop(read_field<bool>(node, "enable_ingress_saturation_drop", DEFAULT_ENABLE_INGRESS_SATURATION_DROP)),
-          m_ingress_saturation_drop_threshold(read_field<double>(node, "ingress_saturation_drop_threshold", DEFAULT_INGRESS_SATURATION_DROP_THRESHOLD)),
-          m_flow_control_resume_threshold(read_field<double>(node, "flow_control_resume_threshold", DEFAULT_FLOW_CONTROL_RESUME_THRESHOLD)),
-          m_dropped_message_cache_size(read_field<uint32_t>(node, "dropped_message_cache_size", DEFAULT_DROPPED_MESSAGE_CACHE_SIZE)),
+          m_arena_size_bytes(read_field<uint64_t>(tuning_node, "arena_size_bytes", DEFAULT_ARENA_SIZE_BYTES)),
+          m_buffer_size_bytes(read_field<uint32_t>(tuning_node, "buffer_size_bytes", DEFAULT_BUFFER_SIZE_BYTES)),
+          m_maximum_heap_overflow_bytes(read_field<uint64_t>(tuning_node, "maximum_heap_overflow_bytes", DEFAULT_MAXIMUM_HEAP_OVERFLOW_BYTES)),
+          m_maximum_message_size_bytes(read_field<uint64_t>(tuning_node, "maximum_message_size_bytes", DEFAULT_MAXIMUM_MESSAGE_SIZE_BYTES)),
+          m_maximum_outbound_queue_depth(read_field<uint32_t>(tuning_node, "maximum_outbound_queue_depth", DEFAULT_MAXIMUM_OUTBOUND_QUEUE_DEPTH)),
+          m_maximum_orphaned_packets_per_peer(read_field<uint32_t>(tuning_node, "maximum_orphaned_packets_per_peer", DEFAULT_MAXIMUM_ORPHANED_PACKETS_PER_PEER)),
+          m_maximum_pending_packets_per_peer(read_field<uint32_t>(tuning_node, "maximum_pending_packets_per_peer", compute_default_maximum_pending_packets_per_peer(this->m_maximum_message_size_bytes, this->m_buffer_size_bytes))),
+          m_maximum_inbound_backpressure_queue_size(read_field<uint32_t>(tuning_node, "maximum_inbound_backpressure_queue_size", DEFAULT_MAXIMUM_INBOUND_BACKPRESSURE_QUEUE_SIZE)),
+          m_unreliable_reassembly_timeout_milliseconds(read_field<uint32_t>(tuning_node, "unreliable_reassembly_timeout_milliseconds", DEFAULT_UNRELIABLE_REASSEMBLY_TIMEOUT_MILLISECONDS)),
+          m_reliable_reassembly_timeout_milliseconds(read_field<uint32_t>(tuning_node, "reliable_reassembly_timeout_milliseconds", DEFAULT_RELIABLE_REASSEMBLY_TIMEOUT_MILLISECONDS)),
+          m_unreliable_stagnation_timeout_milliseconds(read_field<uint32_t>(tuning_node, "unreliable_stagnation_timeout_milliseconds", compute_default_unreliable_stagnation_timeout_milliseconds(this->m_unreliable_reassembly_timeout_milliseconds))),
+          m_handshake_timeout_seconds(read_field<uint32_t>(tuning_node, "handshake_timeout_seconds", DEFAULT_HANDSHAKE_TIMEOUT_SECONDS)),
+          m_drop_stagnant_unreliable_on_peer_backpressure(read_field<bool>(tuning_node, "drop_stagnant_unreliable_on_peer_backpressure", DEFAULT_DROP_STAGNANT_UNRELIABLE_ON_PEER_BACKPRESSURE)),
+          m_dropped_message_cache_size(read_field<uint32_t>(tuning_node, "dropped_message_cache_size", DEFAULT_DROPPED_MESSAGE_CACHE_SIZE)),
           m_prefer_shared_memory(read_field<bool>(node, "prefer_shared_memory", DEFAULT_PREFER_SHARED_MEMORY)),
-          m_reassembly_inline_chunk_capacity(read_field<uint32_t>(node, "reassembly_inline_chunk_capacity", DEFAULT_REASSEMBLY_INLINE_CHUNK_CAPACITY)),
-          m_reassembly_context_pool_capacity(read_field<uint32_t>(node, "reassembly_context_pool_capacity", DEFAULT_REASSEMBLY_CONTEXT_POOL_CAPACITY)),
-          m_message_descriptor_pool_capacity(read_field<uint32_t>(node, "message_descriptor_pool_capacity", DEFAULT_MESSAGE_DESCRIPTOR_POOL_CAPACITY)),
-          m_shared_memory_lease_timeout_milliseconds(read_field<uint32_t>(node, "shared_memory_lease_timeout_milliseconds", DEFAULT_SHARED_MEMORY_LEASE_TIMEOUT_MILLISECONDS)),
-          m_listen_address(read_field<std::string>(node, "listen_address", std::string(DEFAULT_LISTEN_ADDRESS))),
-          m_deduplication_cache_size(read_field<uint32_t>(node, "deduplication_cache_size", DEFAULT_DEDUPLICATION_CACHE_SIZE)),
-          m_reliable_stream_pool_size(read_field<uint32_t>(node, "reliable_stream_pool_size", DEFAULT_RELIABLE_STREAM_POOL_SIZE)),
-          m_reassembly_small_chunk_slot_count(read_field<uint32_t>(node, "reassembly_small_chunk_slot_count", DEFAULT_REASSEMBLY_SMALL_CHUNK_SLOT_COUNT)),
-          m_reassembly_large_chunk_slot_count(read_field<uint32_t>(node, "reassembly_large_chunk_slot_count", DEFAULT_REASSEMBLY_LARGE_CHUNK_SLOT_COUNT)),
-          m_reassembly_preallocated_chunk_capacity(read_field<uint32_t>(node, "reassembly_preallocated_chunk_capacity", DEFAULT_REASSEMBLY_PREALLOCATED_CHUNK_CAPACITY)),
-          m_stream_decoder_buffer_capacity(read_field<uint32_t>(node, "stream_decoder_buffer_capacity", DEFAULT_STREAM_DECODER_BUFFER_CAPACITY)),
+          m_reassembly_inline_chunk_capacity(read_field<uint32_t>(tuning_node, "reassembly_inline_chunk_capacity", DEFAULT_REASSEMBLY_INLINE_CHUNK_CAPACITY)),
+          m_reassembly_context_pool_capacity(read_field<uint32_t>(tuning_node, "reassembly_context_pool_capacity", DEFAULT_REASSEMBLY_CONTEXT_POOL_CAPACITY)),
+          m_message_descriptor_pool_capacity(read_field<uint32_t>(tuning_node, "message_descriptor_pool_capacity", compute_default_message_descriptor_pool_capacity(this->m_arena_size_bytes, this->m_buffer_size_bytes))),
+          m_shared_memory_lease_timeout_milliseconds(read_field<uint32_t>(tuning_node, "shared_memory_lease_timeout_milliseconds", DEFAULT_SHARED_MEMORY_LEASE_TIMEOUT_MILLISECONDS)),
+          m_listen_address(read_required_field<std::string>(node, "listen_address")),
+          m_deduplication_cache_size(read_field<uint32_t>(tuning_node, "deduplication_cache_size", DEFAULT_DEDUPLICATION_CACHE_SIZE)),
+          m_reliable_stream_pool_size(read_field<uint32_t>(tuning_node, "reliable_stream_pool_size", DEFAULT_RELIABLE_STREAM_POOL_SIZE)),
+          m_reassembly_small_chunk_slot_count(read_field<uint32_t>(tuning_node, "reassembly_small_chunk_slot_count", DEFAULT_REASSEMBLY_SMALL_CHUNK_SLOT_COUNT)),
+          m_reassembly_large_chunk_slot_count(read_field<uint32_t>(tuning_node, "reassembly_large_chunk_slot_count", DEFAULT_REASSEMBLY_LARGE_CHUNK_SLOT_COUNT)),
+          m_reassembly_preallocated_chunk_capacity(read_field<uint32_t>(tuning_node, "reassembly_preallocated_chunk_capacity", DEFAULT_REASSEMBLY_PREALLOCATED_CHUNK_CAPACITY)),
+          m_stream_decoder_buffer_capacity(read_field<uint32_t>(tuning_node, "stream_decoder_buffer_capacity", compute_default_stream_decoder_buffer_capacity(this->m_known_peers.size(), this->m_reliable_stream_pool_size))),
           m_tls_certificate_path(read_field<std::string>(node, "tls_certificate_path", std::string{})),
           m_tls_private_key_path(read_field<std::string>(node, "tls_private_key_path", std::string{}))
     {
@@ -600,6 +669,8 @@ namespace sss::communication
             if (inet_pton(AF_INET, this->m_listen_address.c_str(), &address_storage) <= 0)
                 throw std::invalid_argument("listen_address must be a valid IPv4 address (e.g. 0.0.0.0 or 127.0.0.1)");
         }
+        if (this->m_known_peers.empty() && !this->m_allow_unknown_peers)
+            throw std::invalid_argument("Configuration cannot have empty known_peers when unknown_peers.allowed is false");
         if (this->m_deduplication_cache_size == 0)
             throw std::invalid_argument("deduplication_cache_size must be non-zero");
         if ((this->m_reliable_stream_pool_size < MINIMUM_RELIABLE_STREAM_POOL_SIZE) || (this->m_reliable_stream_pool_size > MAXIMUM_RELIABLE_STREAM_POOL_SIZE))
@@ -641,12 +712,6 @@ namespace sss::communication
             throw std::invalid_argument("message_descriptor_pool_capacity must be non-zero");
         if (this->m_shared_memory_lease_timeout_milliseconds == 0)
             throw std::invalid_argument("shared_memory_lease_timeout_milliseconds must be non-zero");
-        if (!std::isfinite(this->m_ingress_saturation_drop_threshold) || (this->m_ingress_saturation_drop_threshold <= 0.0) || (this->m_ingress_saturation_drop_threshold >= 1.0))
-            throw std::invalid_argument("ingress_saturation_drop_threshold must be strictly between 0.0 and 1.0");
-        if (!std::isfinite(this->m_flow_control_resume_threshold) || (this->m_flow_control_resume_threshold <= 0.0) || (this->m_flow_control_resume_threshold >= 1.0))
-            throw std::invalid_argument("flow_control_resume_threshold must be strictly between 0.0 and 1.0");
-        if (this->m_flow_control_resume_threshold >= this->m_ingress_saturation_drop_threshold)
-            throw std::invalid_argument("flow_control_resume_threshold must be strictly less than ingress_saturation_drop_threshold to prevent hysteresis collision");
         if (this->m_reassembly_small_chunk_slot_count == 0)
             throw std::invalid_argument("reassembly_small_chunk_slot_count must be non-zero");
         if (this->m_reassembly_large_chunk_slot_count == 0)
@@ -751,21 +816,6 @@ namespace sss::communication
     bool Configuration::drop_stagnant_unreliable_on_peer_backpressure() const noexcept
     {
         return this->m_drop_stagnant_unreliable_on_peer_backpressure;
-    }
-
-    bool Configuration::enable_ingress_saturation_drop() const noexcept
-    {
-        return this->m_enable_ingress_saturation_drop;
-    }
-
-    double Configuration::ingress_saturation_drop_threshold() const noexcept
-    {
-        return this->m_ingress_saturation_drop_threshold;
-    }
-
-    double Configuration::flow_control_resume_threshold() const noexcept
-    {
-        return this->m_flow_control_resume_threshold;
     }
 
     uint32_t Configuration::dropped_message_cache_size() const noexcept

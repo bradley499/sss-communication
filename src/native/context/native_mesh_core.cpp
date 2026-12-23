@@ -47,8 +47,8 @@ namespace sss::communication
             core_configuration.reliable_reassembly_timeout_milliseconds = configuration.reliable_reassembly_timeout_milliseconds();
             core_configuration.reassembly_inline_chunk_capacity = configuration.reassembly_inline_chunk_capacity();
             core_configuration.reassembly_context_pool_capacity = configuration.reassembly_context_pool_capacity();
-            core_configuration.enable_ingress_saturation_drop = configuration.enable_ingress_saturation_drop();
-            core_configuration.ingress_saturation_drop_threshold = configuration.ingress_saturation_drop_threshold();
+            core_configuration.enable_ingress_saturation_drop = Configuration::ENABLE_INGRESS_SATURATION_DROP;
+            core_configuration.ingress_saturation_drop_threshold = Configuration::INGRESS_SATURATION_DROP_THRESHOLD;
             core_configuration.wire_headroom_bytes = LIBWEBSOCKETS_PRE_PADDING;
             core_configuration.leased_message_buffer_capacity = std::max<std::size_t>(MINIMUM_NATIVE_LEASE_CAPACITY, configuration.message_descriptor_pool_capacity());
             core_configuration.maximum_active_reassembly_contexts = 0U;

@@ -61,8 +61,11 @@ TEST(MeshRoutingAndRelaySuite, SplitHorizonPassingFilterEvaluationAndChildStream
     {
         std::ofstream yaml_stream(config_path, std::ios::trunc);
         yaml_stream << "listen_port: 35202\n"
+                    << "listen_address: \"0.0.0.0\"\n"
                     << "prefer_shared_memory: true\n"
-                    << "known_peers: []\n";
+                    << "known_peers: []\n"
+                    << "unknown_peers:\n"
+                    << "  allowed: true\n";
     }
     TestCommunicationManager manager(config_path);
 

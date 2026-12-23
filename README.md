@@ -14,53 +14,27 @@ The library automatically selects the transport:
 This project requires certain packages to be installed onto the system during the build process. To see the full list of packages required for building the library and running the test suites, please see the contents of the file [DEPENDENCIES](DEPENDENCIES).
 
 ## Configurations
-An initial configuration file must be defined, and will hold descriptions of the network and memory properties for the communication node.
+The communication engine is configured via a YAML file (either under a top-level `communication:` mapping or as root keys). Connection identity and peer policy fields are required, while shared memory, TLS certificate paths, and internal `tuning` overrides are optional.
 
-The configuration file expects a YAML document with the following properties:
-|Property|Type|Default|Meaning|
+### Top-Level Configuration (`communication:`)
+|Property|Type|Requirement / Default|Meaning|
 |---|---|---|---|
-|`listen_port`|`number`|`4433`|*Optional* - The network UDP port number for incoming WebTransport connections.|
-|`listen_address`|`string`|`"0.0.0.0"`|*Optional* - The host network IPv4 address to bind for incoming WebTransport connections.|
-|`deduplication_cache_size`|`number`|`10000`|*Optional* - Maximum number of recent message sequence entries retained in the deduplication cache.|
-|`reliable_stream_pool_size`|`number`|`4`|*Optional* - Number of persistent unidirectional reliable WebTransport streams maintained per connected peer (valid range: `1` to `64`). Messages route by subject hash to provide strict per-subject FIFO ordering without cross-subject head-of-line blocking.|
-|`known_peers`|Sequence of mappings (`hostname`, `port`, optional `limit`) or sequence of scalar strings (`"hostname:port"`)|`[]`|*Optional* - Initial peer network endpoints and directional subject limits.|
-|`unknown_peers`|Mapping (`allowed` boolean, optional `limit`)|`{ allowed: true }` (permissive)|*Optional* - Connection policy and fallback directional subject limits applied to incoming peers not listed in `known_peers`.|
-|`arena_size_bytes`|`number`|`67108864` (64 MB)|*Optional* - The static memory arena capacity in bytes.|
-|`buffer_size_bytes`|`number`|`65536` (64 KB)|*Optional* - The fixed memory slot size in bytes.|
-|`maximum_heap_overflow_bytes`|`number`|`134217728` (128 MB)|*Optional* - Maximum allowable dynamic heap fallback memory during traffic bursts. Setting `0` disables runtime heap fallback and enforces startup-only fixed-budget preallocation.|
-|`maximum_message_size_bytes`|`number`|`33554432` (32 MB)|*Optional* - Maximum allowable logical message payload size in bytes.|
-|`maximum_outbound_queue_depth`|`number`|`4096`|*Optional* - Maximum capacity of the cross-thread pending broadcast handoff queue.|
-|`maximum_orphaned_packets_per_peer`|`number`|`64`|*Optional* - Maximum allowed un-associated continuation chunks per peer before eviction.|
-|`maximum_pending_packets_per_peer`|`number`|`1024`|*Optional* - Maximum pending outbound packets queued per individual peer.|
-|`maximum_inbound_backpressure_queue_size`|`number`|`4096`|*Optional* - Maximum capacity of the inbound queue holding messages during backpressure.|
-|`unreliable_reassembly_timeout_milliseconds`|`number`|`50`|*Optional* - Reassembly deadline in milliseconds for unreliable message streams.|
-|`reliable_reassembly_timeout_milliseconds`|`number`|`30000`|*Optional* - Reassembly deadline in milliseconds for reliable message streams.|
-|`unreliable_stagnation_timeout_milliseconds`|`number`|`100`|*Optional* - Duration in milliseconds before an un-serviced unreliable frame is deemed stagnant.|
-|`handshake_timeout_seconds`|`number`|`10`|*Optional* - Timeout in seconds to complete the peer handshake before closing the connection.|
-|`drop_stagnant_unreliable_on_peer_backpressure`|`boolean`|`true`|*Optional* - Whether to drop stagnant unreliable packets when a peer queue saturates.|
-|`enable_ingress_saturation_drop`|`boolean`|`true`|*Optional* - Whether to drop un-associated incoming packets when memory arena reaches saturation.|
-|`ingress_saturation_drop_threshold`|`number` (float)|`0.80`|*Optional* - Memory saturation fraction (strictly between `0.0` and `1.0`) above which un-associated ingress packets are dropped.|
-|`flow_control_resume_threshold`|`number` (float)|`0.70`|*Optional* - Memory saturation fraction (strictly between `0.0` and `1.0`, and less than `ingress_saturation_drop_threshold`) below which throttled ingress resumes.|
-|`dropped_message_cache_size`|`number`|`10000`|*Optional* - Maximum capacity of the ring cache tracking suppressed dropped message sequences.|
-|`prefer_shared_memory`|`boolean`|`false`|*Optional* - Whether to prefer zero-copy POSIX shared memory for co-located kernel peers.|
-|`reassembly_inline_chunk_capacity`|`number`|`64`|*Optional* - Number of inline frame chunk slots preallocated per reassembly context (valid range: `1` to `64`).|
-|`reassembly_context_pool_capacity`|`number`|`256`|*Optional* - Preallocated capacity of the reassembly context pool.|
-|`reassembly_small_chunk_slot_count`|`number`|`4096`|*Optional* - Number of preallocated small chunk slots sized below the datagram MTU (`1,136` bytes).|
-|`reassembly_large_chunk_slot_count`|`number`|`128`|*Optional* - Number of preallocated large chunk slots handling chunks above `1,136` bytes up to `buffer_size_bytes` (or `65,536`).|
-|`reassembly_preallocated_chunk_capacity`|`number`|`0`|*Optional* - Explicit overflow chunk entry capacity preallocated per pooled reassembly context (valid range: `0` to `65536`; `0` automatically derives capacity covering both `RELIABLE` and single-slot `UNRELIABLE` chunk counts when `maximum_heap_overflow_bytes` is `0`, and allocates lazily when overflow is enabled).|
-|`stream_decoder_buffer_capacity`|`number`|`64`|*Optional* - Preallocated slot count for active and recycled stream frame accumulation buffers.|
-|`message_descriptor_pool_capacity`|`number`|`4096`|*Optional* - Preallocated capacity of the message descriptor pool.|
-|`shared_memory_lease_timeout_milliseconds`|`number`|`30000`|*Optional* - Timeout in milliseconds before an unacknowledged shared memory lease expires.|
-|`tls_certificate_path`|`string`|`""`|*Optional* - Path to a PEM-encoded CA-signed leaf or fullchain TLS certificate file. If omitted (alongside `tls_private_key_path`), ephemeral 14-day self-signed certificates are generated in RAM and rotated every 7 days.|
-|`tls_private_key_path`|`string`|`""`|*Optional* - Path to the matching PEM-encoded TLS private key file (required whenever `tls_certificate_path` is specified).|
+|`listen_port`|`number`|**Required**|UDP port number bound for incoming WebTransport connections.|
+|`listen_address`|`string`|**Required**|Host IPv4 address bound for incoming WebTransport connections (e.g., `"0.0.0.0"` or `"127.0.0.1"`).|
+|`known_peers`|Sequence of mappings (`hostname`, `port`, optional `limit`) or `"hostname:port"` strings|**Required** (may be `[]` if `unknown_peers.allowed` is `true`)|Initial peer network endpoints and directional subject limits.|
+|`unknown_peers`|Mapping (`allowed` boolean, optional `limit`)|**Required** (`allowed` is required; `limit` is optional)|Connection policy and fallback directional subject limits applied to incoming peers not listed in `known_peers`. Cannot be `allowed: false` when `known_peers` is `[]` (throws `std::invalid_argument` during startup).|
+|`prefer_shared_memory`|`boolean`|Optional (`false`)|Whether to prefer zero-copy POSIX shared memory for co-located kernel peers.|
+|`tls_certificate_path`|`string`|Optional (`""`)|Path to a PEM-encoded CA-signed leaf or fullchain TLS certificate file. If omitted (alongside `tls_private_key_path`), ephemeral 14-day self-signed certificates are generated in RAM and rotated every 7 days.|
+|`tls_private_key_path`|`string`|Optional (`""`)|Path to the matching PEM-encoded TLS private key file (required whenever `tls_certificate_path` is specified).|
+|`tuning`|Mapping|Optional (`{}`)|Optional sub-block for memory budgets, queues, reassembly pools, stream pools, and timeouts (see table below).|
 
-An example configuration structure could look like the following:
 ```yaml
 communication:
   listen_port: 4433
   listen_address: "0.0.0.0"
-  deduplication_cache_size: 10000
-  reliable_stream_pool_size: 4
+  prefer_shared_memory: true
+  tls_certificate_path: ""
+  tls_private_key_path: ""
   known_peers:
     - hostname: "192.168.1.10"
       port: 4433
@@ -91,35 +65,41 @@ communication:
       outgoing:
         allow:
           - "public/telemetry"
-  arena_size_bytes: 67108864
-  buffer_size_bytes: 65536
-  maximum_heap_overflow_bytes: 134217728
-  maximum_message_size_bytes: 33554432
-  maximum_outbound_queue_depth: 4096
-  maximum_orphaned_packets_per_peer: 64
-  maximum_pending_packets_per_peer: 1024
-  maximum_inbound_backpressure_queue_size: 4096
-  unreliable_reassembly_timeout_milliseconds: 50
-  reliable_reassembly_timeout_milliseconds: 30000
-  unreliable_stagnation_timeout_milliseconds: 100
-  handshake_timeout_seconds: 10
-  drop_stagnant_unreliable_on_peer_backpressure: true
-  enable_ingress_saturation_drop: true
-  ingress_saturation_drop_threshold: 0.80
-  flow_control_resume_threshold: 0.70
-  dropped_message_cache_size: 10000
-  prefer_shared_memory: true
-  reassembly_inline_chunk_capacity: 64
-  reassembly_context_pool_capacity: 256
-  reassembly_small_chunk_slot_count: 4096
-  reassembly_large_chunk_slot_count: 128
-  reassembly_preallocated_chunk_capacity: 0
-  stream_decoder_buffer_capacity: 64
-  message_descriptor_pool_capacity: 4096
-  shared_memory_lease_timeout_milliseconds: 30000
-  tls_certificate_path: ""
-  tls_private_key_path: ""
+  tuning: # Optional - omit any key (or the whole block) to use defaults
+    maximum_message_size_bytes: 33554432
+    arena_size_bytes: 67108864
+    maximum_heap_overflow_bytes: 134217728
 ```
+
+### Tuning Configuration (`communication.tuning:`)
+All properties below are optional and must be placed inside `tuning:` when overridden. Several defaults scale automatically from your configured limits when omitted. *(Ingress arena saturation shedding at `80%` and flow-control resume at `70%` are fixed internal hysteresis guards.)*
+
+|Property|Type|Default|Meaning|
+|---|---|---|---|
+|`arena_size_bytes`|`number`|`67108864` (64 MB)|Static memory arena capacity in bytes (also sizes shared memory ring buffers).|
+|`buffer_size_bytes`|`number`|`65536` (64 KB)|Fixed memory slot and wire chunk size in bytes.|
+|`maximum_heap_overflow_bytes`|`number`|`134217728` (128 MB)|Maximum allowable dynamic heap fallback memory during traffic bursts. Setting `0` disables runtime heap fallback and enforces startup-only fixed-budget preallocation.|
+|`maximum_message_size_bytes`|`number`|`33554432` (32 MB)|Maximum allowable logical message payload size in bytes.|
+|`maximum_pending_packets_per_peer`|`number`|`max(1024, ceil(maximum_message_size_bytes / buffer_size_bytes) * 2)` (`1024` at defaults)|Maximum pending outbound chunks queued per individual peer.|
+|`maximum_outbound_queue_depth`|`number`|`4096`|Maximum capacity of the cross-thread pending broadcast handoff queue.|
+|`maximum_orphaned_packets_per_peer`|`number`|`64`|Maximum allowed un-associated continuation chunks per peer before eviction.|
+|`maximum_inbound_backpressure_queue_size`|`number`|`4096`|Maximum capacity of the inbound queue holding messages during backpressure.|
+|`unreliable_reassembly_timeout_milliseconds`|`number`|`50`|Reassembly deadline in milliseconds for unreliable message streams.|
+|`reliable_reassembly_timeout_milliseconds`|`number`|`30000`|Reassembly deadline in milliseconds for reliable message streams.|
+|`unreliable_stagnation_timeout_milliseconds`|`number`|`max(100, unreliable_reassembly_timeout_milliseconds * 2)` (`100` at defaults)|Duration in milliseconds before an un-serviced unreliable frame is deemed stagnant.|
+|`handshake_timeout_seconds`|`number`|`10`|Timeout in seconds to complete the peer handshake before closing the connection.|
+|`drop_stagnant_unreliable_on_peer_backpressure`|`boolean`|`true`|Whether to drop stagnant unreliable packets when a peer queue saturates.|
+|`deduplication_cache_size`|`number`|`10000`|Maximum number of recent message sequence entries retained in the deduplication cache.|
+|`dropped_message_cache_size`|`number`|`10000`|Maximum capacity of the ring cache tracking suppressed dropped message sequences.|
+|`reliable_stream_pool_size`|`number`|`4`|Number of persistent unidirectional reliable WebTransport streams maintained per connected peer (valid range: `1` to `64`). Messages route by subject hash to provide strict per-subject FIFO ordering without cross-subject head-of-line blocking.|
+|`reassembly_inline_chunk_capacity`|`number`|`64`|Number of inline frame chunk slots preallocated per reassembly context (valid range: `1` to `64`).|
+|`reassembly_context_pool_capacity`|`number`|`256`|Preallocated capacity of the reassembly context pool.|
+|`reassembly_small_chunk_slot_count`|`number`|`4096`|Number of preallocated small chunk slots sized below the datagram MTU (`1,136` bytes).|
+|`reassembly_large_chunk_slot_count`|`number`|`128`|Number of preallocated large chunk slots handling chunks above `1,136` bytes up to `buffer_size_bytes` (or `65,536`).|
+|`reassembly_preallocated_chunk_capacity`|`number`|`0`|Explicit overflow chunk entry capacity preallocated per pooled reassembly context (valid range: `0` to `65536`; `0` automatically derives capacity covering both `RELIABLE` and single-slot `UNRELIABLE` chunk counts when `maximum_heap_overflow_bytes` is `0`, and allocates lazily when overflow is enabled).|
+|`stream_decoder_buffer_capacity`|`number`|`max(64, known_peers.size() * (reliable_stream_pool_size + 1))` (`64` at defaults)|Preallocated slot count for active and recycled stream frame accumulation buffers.|
+|`message_descriptor_pool_capacity`|`number`|`max(4096, arena_size_bytes / buffer_size_bytes)` (`4096` at defaults)|Preallocated capacity of the message descriptor pool.|
+|`shared_memory_lease_timeout_milliseconds`|`number`|`30000`|Timeout in milliseconds before an unacknowledged shared memory lease expires.|
 
 ### Directional Subject Filtering (`limit`)
 Each configured peer in `known_peers` - as well as the `unknown_peers` fallback policy - can specify an optional `limit` map. If an incoming peer matches a `known_peers` entry, that entry's `limit` applies; otherwise, `unknown_peers.allowed` governs whether the connection is accepted, and `unknown_peers.limit` applies when accepted. This enables granular access control and topic isolation across three independent traffic directions:
