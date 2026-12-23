@@ -203,11 +203,12 @@ bool sent_raw = communication.broadcast("sensor/raw", static_cast<void const *>(
 ```
 
 ### 3. Processing and Receiving Messages
-Call `process` in your application loop to drive network reactor cycles and process network traffic. When messages arrive, retrieve them using `pop_message`.
+Call `process` in your application loop to drive network reactor cycles and process network traffic. It accepts either an integer millisecond timeout or any `std::chrono::duration` (non-positive values poll without blocking, sub-millisecond positive values round up to `1 ms`, and large values clamp to `uint32_t` max milliseconds). When messages arrive, retrieve them using `pop_message`.
 
 ```cpp
-// Drive reactor with a 10 millisecond timeout
+// Drive reactor with a 10 millisecond timeout (integer milliseconds or std::chrono::duration)
 communication.process(10);
+communication.process(std::chrono::milliseconds(10));
 
 // Extract all completed messages
 while (std::optional<sss::communication::Message> message = communication.pop_message())

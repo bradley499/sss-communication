@@ -521,3 +521,27 @@ TEST(ConfigurationAndApiSuite, ConfigurationSmartOmittedDefaultsAndExplicitOverr
     // Zero buffer_size_bytes still fails validation cleanly without division by zero during omitted-default computation.
     EXPECT_THROW((void)Configuration(YAML::Load(("listen_port: 35440\n" + required_prefix + "tuning:\n  buffer_size_bytes: 0\n"))), std::invalid_argument);
 }
+
+/**
+ * @brief Verify Communication::process accepts std::chrono durations alongside uint32_t milliseconds.
+ */
+TEST(ConfigurationAndApiSuite, ProcessSupportsChronoDurationOverloads)
+{
+    std::filesystem::path const configuration_path = create_test_configuration("process_chrono_overloads.yaml", 35441U, 4U, 65536U, 4U, 64U);
+
+    {
+        Communication communication(configuration_path);
+        EXPECT_FALSE(communication.process());
+        EXPECT_FALSE(communication.process(0U));
+        EXPECT_FALSE(communication.process(std::chrono::milliseconds(0)));
+        EXPECT_FALSE(communication.process(std::chrono::seconds(0)));
+        EXPECT_FALSE(communication.process(std::chrono::milliseconds(-50)));
+        EXPECT_FALSE(communication.process(std::chrono::duration<double>(-1.0)));
+        EXPECT_FALSE(communication.process(std::chrono::microseconds(500)));
+        EXPECT_FALSE(communication.process(std::chrono::nanoseconds(1)));
+        EXPECT_FALSE(communication.process(std::chrono::milliseconds(5)));
+        EXPECT_FALSE(communication.process(std::chrono::duration<double>(0.005)));
+    }
+
+    std::filesystem::remove(configuration_path);
+}
