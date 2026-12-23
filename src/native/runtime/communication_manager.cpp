@@ -145,8 +145,8 @@ namespace sss::communication
 
     void CommunicationManager::initialize_scheduled_events()
     {
-        // 1. Periodic TLS certificate rotation / expiration check (every 60 seconds)
-        this->m_scheduled_event_manager.schedule_periodic(std::chrono::seconds(60),
+        // 1. Periodic in-memory TLS certificate swap / expiration check (every 5 seconds; disk polling runs on background thread)
+        this->m_scheduled_event_manager.schedule_periodic(std::chrono::seconds(5),
                                                           [this](std::chrono::steady_clock::time_point const current_timestamp)
                                                           {
                                                               if (!this->m_reactor.rotate_tls_certificate_if_needed(current_timestamp))

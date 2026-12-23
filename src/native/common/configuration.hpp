@@ -106,21 +106,6 @@ namespace sss::communication
         bool m_drop_stagnant_unreliable_on_peer_backpressure;
 
         /**
-         * @brief Flag to enable dropping un-associated packets under high memory load.
-         */
-        bool m_enable_ingress_saturation_drop;
-
-        /**
-         * @brief The memory saturation threshold above which un-associated ingress packets are dropped.
-         */
-        double m_ingress_saturation_drop_threshold;
-
-        /**
-         * @brief The memory saturation threshold below which input flow resumes.
-         */
-        double m_flow_control_resume_threshold;
-
-        /**
          * @brief The capacity of the cache tracking recently dropped messages.
          */
         uint32_t m_dropped_message_cache_size;
@@ -202,7 +187,29 @@ namespace sss::communication
          */
         explicit Configuration(YAML::Node const &node, bool is_resolved);
 
+        /**
+         * @brief Internal constructor reading core fields from node and tuning overrides from tuning_node.
+         * @param node The resolved top-level configuration YAML node.
+         * @param tuning_node The optional nested tuning YAML mapping node.
+         */
+        explicit Configuration(YAML::Node const &node, YAML::Node const &tuning_node);
+
     public:
+        /**
+         * @brief Fixed flag enabling dropping of un-associated ingress chunks when the arena reaches saturation.
+         */
+        static constexpr bool ENABLE_INGRESS_SATURATION_DROP = true;
+
+        /**
+         * @brief Fixed memory saturation fraction above which un-associated unreliable ingress chunks are dropped.
+         */
+        static constexpr double INGRESS_SATURATION_DROP_THRESHOLD = 0.80;
+
+        /**
+         * @brief Fixed memory saturation fraction below which throttled ingress streams resume.
+         */
+        static constexpr double FLOW_CONTROL_RESUME_THRESHOLD = 0.70;
+
         /**
          * @brief Construct configuration from a pre-parsed YAML node.
          * @param node The pre-parsed YAML node.
@@ -344,24 +351,6 @@ namespace sss::communication
          * @returns True if dropping is enabled, false otherwise.
          */
         [[nodiscard]] bool drop_stagnant_unreliable_on_peer_backpressure() const noexcept;
-
-        /**
-         * @brief Get whether ingress saturation drop is enabled.
-         * @returns True if saturation drop is enabled, false otherwise.
-         */
-        [[nodiscard]] bool enable_ingress_saturation_drop() const noexcept;
-
-        /**
-         * @brief Get the ingress saturation drop threshold.
-         * @returns Saturation ratio threshold for dropping ingress.
-         */
-        [[nodiscard]] double ingress_saturation_drop_threshold() const noexcept;
-
-        /**
-         * @brief Get the flow control resume threshold.
-         * @returns Saturation ratio threshold.
-         */
-        [[nodiscard]] double flow_control_resume_threshold() const noexcept;
 
         /**
          * @brief Get the dropped message cache size.

@@ -65,6 +65,16 @@ namespace sss::communication
         constexpr std::chrono::hours DEFAULT_CERTIFICATE_ROTATION_INTERVAL((24 * 7));
 
         /**
+         * @brief Default background polling interval for file-backed certificate changes (60 seconds).
+         */
+        constexpr std::chrono::seconds DEFAULT_FILE_POLL_INTERVAL(60);
+
+        /**
+         * @brief Minimum permitted background polling interval for file-backed certificate changes (10 milliseconds).
+         */
+        constexpr std::chrono::milliseconds MINIMUM_FILE_POLL_INTERVAL(10);
+
+        /**
          * @brief Maximum count of retired TLS credential pairs retained to prevent dangling references.
          */
         constexpr std::size_t MAXIMUM_RETIRED_CREDENTIALS = 32;
@@ -168,6 +178,17 @@ namespace sss::communication
         [[nodiscard]] bool file_identities_equal(CertificateFileIdentity const &left, CertificateFileIdentity const &right) noexcept
         {
             return ((left.is_valid == right.is_valid) && (left.device_identifier == right.device_identifier) && (left.inode_number == right.inode_number) && (left.file_size_bytes == right.file_size_bytes) && (left.modification_seconds == right.modification_seconds) && (left.modification_nanoseconds == right.modification_nanoseconds) && (left.status_change_seconds == right.status_change_seconds) && (left.status_change_nanoseconds == right.status_change_nanoseconds));
+        }
+
+        /**
+         * @brief Compare the PEM certificate and private key content of two credential snapshots.
+         * @param left First credential snapshot.
+         * @param right Second credential snapshot.
+         * @returns True when both certificate and private key PEM contents match exactly.
+         */
+        [[nodiscard]] bool credentials_content_equal(TransportLayerSecurityCredentials const &left, TransportLayerSecurityCredentials const &right) noexcept
+        {
+            return ((left.certificate_pem == right.certificate_pem) && (left.private_key_pem == right.private_key_pem));
         }
 
         /**
@@ -436,6 +457,90 @@ namespace sss::communication
 
     void TransportLayerSecurityCertificate::background_worker_loop()
     {
+        if (this->m_source_mode == CertificateSourceMode::FILE_BACKED)
+        {
+            this->run_file_backed_worker_loop();
+            return;
+        }
+        this->run_self_signed_worker_loop();
+    }
+
+    void TransportLayerSecurityCertificate::run_file_backed_worker_loop()
+    {
+        while (!this->m_stop_worker.load(std::memory_order_acquire))
+        {
+            std::filesystem::path certificate_path_snapshot;
+            std::filesystem::path private_key_path_snapshot;
+            CertificateFileIdentity baseline_certificate_identity;
+            CertificateFileIdentity baseline_private_key_identity;
+            {
+                std::unique_lock<std::mutex> stage_lock(this->m_stage_mutex);
+                this->m_worker_condition_variable.wait_for(stage_lock, this->m_file_poll_interval,
+                                                           [this]()
+                                                           {
+                                                               return (this->m_stop_worker.load(std::memory_order_acquire) || this->m_reload_requested);
+                                                           });
+                if (this->m_stop_worker.load(std::memory_order_acquire))
+                    break;
+
+                this->m_reload_requested = false;
+                certificate_path_snapshot = this->m_certificate_path;
+                private_key_path_snapshot = this->m_private_key_path;
+                if (this->m_staged_credentials != nullptr)
+                {
+                    baseline_certificate_identity = this->m_staged_certificate_file_identity;
+                    baseline_private_key_identity = this->m_staged_private_key_file_identity;
+                }
+                else
+                {
+                    baseline_certificate_identity = this->m_certificate_file_identity;
+                    baseline_private_key_identity = this->m_private_key_file_identity;
+                }
+            }
+
+            if (certificate_path_snapshot.empty() || private_key_path_snapshot.empty())
+                continue;
+
+            CertificateFileIdentity const current_certificate_identity = read_certificate_file_identity(certificate_path_snapshot);
+            CertificateFileIdentity const current_private_key_identity = read_certificate_file_identity(private_key_path_snapshot);
+            if (!current_certificate_identity.is_valid || !current_private_key_identity.is_valid)
+                continue;
+
+            if (file_identities_equal(current_certificate_identity, baseline_certificate_identity) && file_identities_equal(current_private_key_identity, baseline_private_key_identity))
+                continue;
+
+            try
+            {
+                std::shared_ptr<TransportLayerSecurityCredentials const> reloaded_credentials = TransportLayerSecurityCertificate::load_and_validate_from_files(certificate_path_snapshot, private_key_path_snapshot, std::chrono::steady_clock::now());
+                std::unique_lock<std::mutex> stage_lock(this->m_stage_mutex);
+                if (this->m_stop_worker.load(std::memory_order_acquire))
+                    break;
+
+                if ((this->m_active_credentials != nullptr) && credentials_content_equal(*(reloaded_credentials.get()), *(this->m_active_credentials.get())))
+                {
+                    // Skip SSL_CTX rotation when only file metadata (for example touch or chmod) changed.
+                    this->m_certificate_file_identity = current_certificate_identity;
+                    this->m_private_key_file_identity = current_private_key_identity;
+                    this->m_staged_credentials = nullptr;
+                    this->m_staged_certificate_file_identity = CertificateFileIdentity{};
+                    this->m_staged_private_key_file_identity = CertificateFileIdentity{};
+                }
+                else
+                {
+                    this->m_staged_credentials = std::move(reloaded_credentials);
+                    this->m_staged_certificate_file_identity = current_certificate_identity;
+                    this->m_staged_private_key_file_identity = current_private_key_identity;
+                }
+            }
+            catch (std::exception const &)
+            {
+                // Leave active credentials and prior identities untouched so subsequent polls retry.
+            }
+        }
+    }
+
+    void TransportLayerSecurityCertificate::run_self_signed_worker_loop()
+    {
         while (!this->m_stop_worker.load(std::memory_order_acquire))
         {
             bool need_generate = false;
@@ -507,36 +612,44 @@ namespace sss::communication
           m_hostname((hostname.empty() ? TransportLayerSecurityCertificate::detect_system_hostname() : strip_brackets(hostname))),
           m_validity_duration(std::max(std::chrono::seconds(2), validity_duration)),
           m_rotation_interval(resolve_rotation_interval(validity_duration, rotation_interval)),
+          m_file_poll_interval(DEFAULT_FILE_POLL_INTERVAL),
           m_certificate_path(),
           m_private_key_path(),
           m_certificate_file_identity{},
           m_private_key_file_identity{},
+          m_staged_certificate_file_identity{},
+          m_staged_private_key_file_identity{},
           m_active_credentials(TransportLayerSecurityCertificate::generate_in_memory(this->m_hostname, std::chrono::steady_clock::now(), this->m_validity_duration)),
           m_staged_credentials(nullptr),
           m_retired_credentials(),
           m_stage_mutex(),
           m_worker_condition_variable(),
+          m_reload_requested(false),
           m_stop_worker(false),
           m_worker_thread(&TransportLayerSecurityCertificate::background_worker_loop, this)
     {
     }
 
-    TransportLayerSecurityCertificate::TransportLayerSecurityCertificate(std::filesystem::path const &certificate_path, std::filesystem::path const &private_key_path)
+    TransportLayerSecurityCertificate::TransportLayerSecurityCertificate(std::filesystem::path const &certificate_path, std::filesystem::path const &private_key_path, std::chrono::milliseconds const file_poll_interval)
         : m_source_mode(CertificateSourceMode::FILE_BACKED),
           m_hostname(),
           m_validity_duration(DEFAULT_CERTIFICATE_VALIDITY),
           m_rotation_interval(DEFAULT_CERTIFICATE_ROTATION_INTERVAL),
+          m_file_poll_interval(std::max(MINIMUM_FILE_POLL_INTERVAL, file_poll_interval)),
           m_certificate_path(certificate_path),
           m_private_key_path(private_key_path),
           m_certificate_file_identity(read_certificate_file_identity(certificate_path)),
           m_private_key_file_identity(read_certificate_file_identity(private_key_path)),
+          m_staged_certificate_file_identity{},
+          m_staged_private_key_file_identity{},
           m_active_credentials(TransportLayerSecurityCertificate::load_and_validate_from_files(certificate_path, private_key_path, std::chrono::steady_clock::now())),
           m_staged_credentials(nullptr),
           m_retired_credentials(),
           m_stage_mutex(),
           m_worker_condition_variable(),
-          m_stop_worker(true),
-          m_worker_thread()
+          m_reload_requested(false),
+          m_stop_worker(false),
+          m_worker_thread(&TransportLayerSecurityCertificate::background_worker_loop, this)
     {
     }
 
@@ -561,15 +674,19 @@ namespace sss::communication
           m_hostname(),
           m_validity_duration(DEFAULT_CERTIFICATE_VALIDITY),
           m_rotation_interval(DEFAULT_CERTIFICATE_ROTATION_INTERVAL),
+          m_file_poll_interval(DEFAULT_FILE_POLL_INTERVAL),
           m_certificate_path(),
           m_private_key_path(),
           m_certificate_file_identity{},
           m_private_key_file_identity{},
+          m_staged_certificate_file_identity{},
+          m_staged_private_key_file_identity{},
           m_active_credentials(nullptr),
           m_staged_credentials(nullptr),
           m_retired_credentials(),
           m_stage_mutex(),
           m_worker_condition_variable(),
+          m_reload_requested(false),
           m_stop_worker(false),
           m_worker_thread()
     {
@@ -587,16 +704,21 @@ namespace sss::communication
             this->m_hostname = std::move(other.m_hostname);
             this->m_validity_duration = other.m_validity_duration;
             this->m_rotation_interval = other.m_rotation_interval;
+            this->m_file_poll_interval = other.m_file_poll_interval;
             this->m_certificate_path = std::move(other.m_certificate_path);
             this->m_private_key_path = std::move(other.m_private_key_path);
             this->m_certificate_file_identity = other.m_certificate_file_identity;
             this->m_private_key_file_identity = other.m_private_key_file_identity;
+            this->m_staged_certificate_file_identity = other.m_staged_certificate_file_identity;
+            this->m_staged_private_key_file_identity = other.m_staged_private_key_file_identity;
             this->m_active_credentials = std::move(other.m_active_credentials);
             this->m_staged_credentials = std::move(other.m_staged_credentials);
             this->m_retired_credentials = std::move(other.m_retired_credentials);
+            this->m_reload_requested = other.m_reload_requested;
+            other.m_reload_requested = false;
         }
 
-        if ((this->m_source_mode == CertificateSourceMode::SELF_SIGNED) && !this->m_hostname.empty())
+        if (((this->m_source_mode == CertificateSourceMode::SELF_SIGNED) && !this->m_hostname.empty()) || ((this->m_source_mode == CertificateSourceMode::FILE_BACKED) && !this->m_certificate_path.empty() && !this->m_private_key_path.empty()))
             this->m_worker_thread = std::thread(&TransportLayerSecurityCertificate::background_worker_loop, this);
     }
 
@@ -626,10 +748,13 @@ namespace sss::communication
                 this->m_hostname = std::move(other.m_hostname);
                 this->m_validity_duration = other.m_validity_duration;
                 this->m_rotation_interval = other.m_rotation_interval;
+                this->m_file_poll_interval = other.m_file_poll_interval;
                 this->m_certificate_path = std::move(other.m_certificate_path);
                 this->m_private_key_path = std::move(other.m_private_key_path);
                 this->m_certificate_file_identity = other.m_certificate_file_identity;
                 this->m_private_key_file_identity = other.m_private_key_file_identity;
+                this->m_staged_certificate_file_identity = other.m_staged_certificate_file_identity;
+                this->m_staged_private_key_file_identity = other.m_staged_private_key_file_identity;
                 if (this->m_active_credentials != nullptr)
                     this->m_retired_credentials.push_back(std::move(this->m_active_credentials));
                 for (auto &retired_credential : other.m_retired_credentials)
@@ -639,9 +764,11 @@ namespace sss::communication
                     this->m_retired_credentials.erase(this->m_retired_credentials.begin());
                 this->m_active_credentials = std::move(other.m_active_credentials);
                 this->m_staged_credentials = std::move(other.m_staged_credentials);
+                this->m_reload_requested = other.m_reload_requested;
+                other.m_reload_requested = false;
             }
 
-            if ((this->m_source_mode == CertificateSourceMode::SELF_SIGNED) && !this->m_hostname.empty())
+            if (((this->m_source_mode == CertificateSourceMode::SELF_SIGNED) && !this->m_hostname.empty()) || ((this->m_source_mode == CertificateSourceMode::FILE_BACKED) && !this->m_certificate_path.empty() && !this->m_private_key_path.empty()))
             {
                 this->m_stop_worker.store(false, std::memory_order_release);
                 this->m_worker_thread = std::thread(&TransportLayerSecurityCertificate::background_worker_loop, this);
@@ -678,19 +805,24 @@ namespace sss::communication
     {
         std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
         if (this->m_source_mode == CertificateSourceMode::FILE_BACKED)
-        {
-            CertificateFileIdentity const current_certificate_identity = read_certificate_file_identity(this->m_certificate_path);
-            CertificateFileIdentity const current_private_key_identity = read_certificate_file_identity(this->m_private_key_path);
-            if (!current_certificate_identity.is_valid || !current_private_key_identity.is_valid)
-                return false;
-
-            return (!file_identities_equal(current_certificate_identity, this->m_certificate_file_identity) || !file_identities_equal(current_private_key_identity, this->m_private_key_file_identity));
-        }
+            return (this->m_staged_credentials != nullptr);
 
         if (this->m_active_credentials == nullptr)
             return true;
         auto const elapsed_duration = (current_time - this->m_active_credentials->creation_time);
         return (elapsed_duration >= this->m_rotation_interval);
+    }
+
+    void TransportLayerSecurityCertificate::request_reload() noexcept
+    {
+        if (this->m_source_mode != CertificateSourceMode::FILE_BACKED)
+            return;
+
+        {
+            std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
+            this->m_reload_requested = true;
+        }
+        this->m_worker_condition_variable.notify_one();
     }
 
     bool TransportLayerSecurityCertificate::rotate(std::chrono::steady_clock::time_point const current_time)
@@ -701,6 +833,33 @@ namespace sss::communication
             std::filesystem::path private_key_path_snapshot;
             {
                 std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
+                if (this->m_staged_credentials != nullptr)
+                {
+                    std::shared_ptr<TransportLayerSecurityCredentials const> staged_credentials = std::move(this->m_staged_credentials);
+                    CertificateFileIdentity const staged_certificate_identity = this->m_staged_certificate_file_identity;
+                    CertificateFileIdentity const staged_private_key_identity = this->m_staged_private_key_file_identity;
+                    this->m_staged_credentials = nullptr;
+                    this->m_staged_certificate_file_identity = CertificateFileIdentity{};
+                    this->m_staged_private_key_file_identity = CertificateFileIdentity{};
+
+                    if ((this->m_active_credentials != nullptr) && credentials_content_equal(*(staged_credentials.get()), *(this->m_active_credentials.get())))
+                    {
+                        this->m_certificate_file_identity = staged_certificate_identity;
+                        this->m_private_key_file_identity = staged_private_key_identity;
+                        return false;
+                    }
+
+                    if (this->m_active_credentials != nullptr)
+                    {
+                        if (this->m_retired_credentials.size() >= MAXIMUM_RETIRED_CREDENTIALS)
+                            this->m_retired_credentials.erase(this->m_retired_credentials.begin());
+                        this->m_retired_credentials.push_back(this->m_active_credentials);
+                    }
+                    this->m_active_credentials = std::move(staged_credentials);
+                    this->m_certificate_file_identity = staged_certificate_identity;
+                    this->m_private_key_file_identity = staged_private_key_identity;
+                    return true;
+                }
                 certificate_path_snapshot = this->m_certificate_path;
                 private_key_path_snapshot = this->m_private_key_path;
             }
@@ -714,6 +873,13 @@ namespace sss::communication
             {
                 std::shared_ptr<TransportLayerSecurityCredentials const> reloaded_credentials = TransportLayerSecurityCertificate::load_and_validate_from_files(certificate_path_snapshot, private_key_path_snapshot, current_time);
                 std::lock_guard<std::mutex> stage_lock(this->m_stage_mutex);
+                if ((this->m_active_credentials != nullptr) && credentials_content_equal(*(reloaded_credentials.get()), *(this->m_active_credentials.get())))
+                {
+                    this->m_certificate_file_identity = pre_load_certificate_identity;
+                    this->m_private_key_file_identity = pre_load_private_key_identity;
+                    return false;
+                }
+
                 if (this->m_active_credentials != nullptr)
                 {
                     if (this->m_retired_credentials.size() >= MAXIMUM_RETIRED_CREDENTIALS)

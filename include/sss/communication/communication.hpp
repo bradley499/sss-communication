@@ -1,9 +1,11 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -219,6 +221,28 @@ namespace sss::communication
          * @returns True if a complete message was staged for extraction, false otherwise.
          */
         bool process(uint32_t const timeout_milliseconds = 0);
+
+        /**
+         * @brief Execute a network reactor and communication processing pass using a standard chrono duration.
+         * @tparam Representation Arithmetic representation type of the duration.
+         * @tparam Period Ratio period type of the duration.
+         * @param timeout The maximum duration to wait for events. Non-positive values poll without blocking, positive sub-millisecond values round up to 1 millisecond, and large values clamp to the maximum uint32_t millisecond count.
+         * @returns True if a complete message was staged for extraction, false otherwise.
+         */
+        template <typename Representation, typename Period>
+        bool process(std::chrono::duration<Representation, Period> const timeout)
+        {
+            double const milliseconds_value = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(timeout).count();
+            if (!(milliseconds_value > 0.0)) // Also guards against NaN
+                return this->process(static_cast<uint32_t>(0U));
+
+            double const maximum_timeout_milliseconds = static_cast<double>(std::numeric_limits<uint32_t>::max());
+            if (milliseconds_value >= maximum_timeout_milliseconds)
+                return this->process(std::numeric_limits<uint32_t>::max());
+
+            std::chrono::milliseconds const rounded_milliseconds = std::chrono::ceil<std::chrono::milliseconds>(timeout);
+            return this->process(static_cast<uint32_t>(rounded_milliseconds.count()));
+        }
 
         /**
          * @brief Extract the currently staged inbound message if available.

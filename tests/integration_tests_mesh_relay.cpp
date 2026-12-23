@@ -59,25 +59,33 @@ namespace
 
         std::ofstream configuration_output_stream(configuration_file_path);
         configuration_output_stream << "listen_port: " << listen_port << "\n";
-        configuration_output_stream << "known_peers:\n";
-        for (auto const &peer_address : known_peer_addresses)
-            configuration_output_stream << "  - \"" << peer_address << "\"\n";
-        configuration_output_stream << "arena_size_bytes: " << (static_cast<uint64_t>(arena_size_megabytes) * 1024 * 1024) << "\n";
-        configuration_output_stream << "buffer_size_bytes: " << buffer_size_bytes << "\n";
-        configuration_output_stream << "maximum_heap_overflow_bytes: " << (static_cast<uint64_t>(maximum_heap_overflow_megabytes) * 1024 * 1024) << "\n";
-        configuration_output_stream << "maximum_message_size_bytes: " << (32ULL * 1024 * 1024) << "\n";
-        configuration_output_stream << "maximum_outbound_queue_depth: " << (queue_depth * 2) << "\n";
-        configuration_output_stream << "maximum_orphaned_packets_per_peer: 64\n";
-        configuration_output_stream << "maximum_pending_packets_per_peer: " << queue_depth << "\n";
-        configuration_output_stream << "unreliable_reassembly_timeout_milliseconds: " << unreliable_reassembly_timeout_milliseconds << "\n";
-        configuration_output_stream << "reliable_reassembly_timeout_milliseconds: 30000\n";
-        configuration_output_stream << "unreliable_stagnation_timeout_milliseconds: 100\n";
-        configuration_output_stream << "drop_stagnant_unreliable_on_peer_backpressure: true\n";
-        configuration_output_stream << "enable_ingress_saturation_drop: true\n";
-        configuration_output_stream << "ingress_saturation_drop_threshold: 0.80\n";
-        configuration_output_stream << "flow_control_resume_threshold: 0.70\n";
-        configuration_output_stream << "dropped_message_cache_size: 10000\n";
+        configuration_output_stream << "listen_address: \"0.0.0.0\"\n";
+        if (known_peer_addresses.empty())
+        {
+            configuration_output_stream << "known_peers: []\n";
+        }
+        else
+        {
+            configuration_output_stream << "known_peers:\n";
+            for (auto const &peer_address : known_peer_addresses)
+                configuration_output_stream << "  - \"" << peer_address << "\"\n";
+        }
+        configuration_output_stream << "unknown_peers:\n";
+        configuration_output_stream << "  allowed: true\n";
         configuration_output_stream << "prefer_shared_memory: " << (prefer_shared_memory ? "true" : "false") << "\n";
+        configuration_output_stream << "tuning:\n";
+        configuration_output_stream << "  arena_size_bytes: " << (static_cast<uint64_t>(arena_size_megabytes) * 1024 * 1024) << "\n";
+        configuration_output_stream << "  buffer_size_bytes: " << buffer_size_bytes << "\n";
+        configuration_output_stream << "  maximum_heap_overflow_bytes: " << (static_cast<uint64_t>(maximum_heap_overflow_megabytes) * 1024 * 1024) << "\n";
+        configuration_output_stream << "  maximum_message_size_bytes: " << (32ULL * 1024 * 1024) << "\n";
+        configuration_output_stream << "  maximum_outbound_queue_depth: " << (queue_depth * 2) << "\n";
+        configuration_output_stream << "  maximum_orphaned_packets_per_peer: 64\n";
+        configuration_output_stream << "  maximum_pending_packets_per_peer: " << queue_depth << "\n";
+        configuration_output_stream << "  unreliable_reassembly_timeout_milliseconds: " << unreliable_reassembly_timeout_milliseconds << "\n";
+        configuration_output_stream << "  reliable_reassembly_timeout_milliseconds: 30000\n";
+        configuration_output_stream << "  unreliable_stagnation_timeout_milliseconds: 100\n";
+        configuration_output_stream << "  drop_stagnant_unreliable_on_peer_backpressure: true\n";
+        configuration_output_stream << "  dropped_message_cache_size: 10000\n";
         configuration_output_stream.close();
 
         return configuration_file_path;

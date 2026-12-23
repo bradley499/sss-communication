@@ -7,7 +7,7 @@ endif()
 set(PROJECT_NAME sss-communication)
 project(${PROJECT_NAME}
         LANGUAGES C CXX
-        VERSION 0.5.0
+        VERSION 0.6.0
         DESCRIPTION "A peer-to-peer mesh networking library for distributed applications using WebTransport")
 
 include(GNUInstallDirs)

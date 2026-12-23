@@ -154,6 +154,7 @@ TEST(MeshSessionsAndHandshakeSuite, UnknownPeersRejectAndFallbackLimitEnforcemen
     {
         std::ofstream configuration_stream(deny_configuration_path);
         configuration_stream << "listen_port: 35305\n"
+                             << "listen_address: \"0.0.0.0\"\n"
                              << "known_peers:\n"
                              << "  - hostname: \"127.0.0.1\"\n"
                              << "    port: 4701\n"
@@ -223,6 +224,8 @@ TEST(MeshSessionsAndHandshakeSuite, UnknownPeersRejectAndFallbackLimitEnforcemen
     {
         std::ofstream configuration_stream(allow_configuration_path);
         configuration_stream << "listen_port: 35306\n"
+                             << "listen_address: \"0.0.0.0\"\n"
+                             << "known_peers: []\n"
                              << "unknown_peers:\n"
                              << "  allowed: true\n"
                              << "  limit:\n"

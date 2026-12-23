@@ -338,7 +338,7 @@ TEST(ReactorAndTlsSuite, TlsCertificateFileBackedCaChainValidationAndHotReload)
     write_text_file(certificate_path, (encode_certificate_to_pem(leaf_certificate_one.get()) + encode_certificate_to_pem(root_certificate.get())));
     write_text_file(private_key_path, encode_private_key_to_pem(leaf_key_one.get()));
 
-    TransportLayerSecurityCertificate file_backed_tls(certificate_path, private_key_path);
+    TransportLayerSecurityCertificate file_backed_tls(certificate_path, private_key_path, std::chrono::milliseconds(20));
     EXPECT_FALSE(file_backed_tls.is_self_signed());
     EXPECT_EQ(file_backed_tls.certificate_path(), certificate_path);
     EXPECT_EQ(file_backed_tls.private_key_path(), private_key_path);
@@ -372,14 +372,43 @@ TEST(ReactorAndTlsSuite, TlsCertificateFileBackedCaChainValidationAndHotReload)
     write_text_file(bad_chain_path, (encode_certificate_to_pem(leaf_certificate_one.get()) + "-----BEGIN CERTIFICATE-----\nINVALID_BASE64@@@\n-----END CERTIFICATE-----\n"));
     EXPECT_THROW((void)TransportLayerSecurityCertificate(bad_chain_path, private_key_path), std::runtime_error);
 
-    // Disk hot-reload picks up renewed certificates safely and preserves active cert if renewal write is invalid.
+    // Helper waiting for the background file-polling worker to stage updated credentials.
+    auto const wait_for_staged_rotation = [&file_backed_tls]()
+    {
+        auto const deadline = (std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        while (!file_backed_tls.needs_rotation(std::chrono::steady_clock::now()) && (std::chrono::steady_clock::now() < deadline))
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return file_backed_tls.needs_rotation(std::chrono::steady_clock::now());
+    };
+
+    std::string const original_certificate_pem = (encode_certificate_to_pem(leaf_certificate_one.get()) + encode_certificate_to_pem(root_certificate.get()));
+    std::string const original_private_key_pem = encode_private_key_to_pem(leaf_key_one.get());
+
+    // Metadata-only touch with identical PEM content must not stage a no-op SSL_CTX rotation.
+    EXPECT_FALSE(file_backed_tls.needs_rotation(std::chrono::steady_clock::now()));
+    std::filesystem::last_write_time(certificate_path, (std::filesystem::last_write_time(certificate_path) + std::chrono::seconds(2)));
+    file_backed_tls.request_reload();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_FALSE(file_backed_tls.needs_rotation(std::chrono::steady_clock::now()));
+    EXPECT_FALSE(file_backed_tls.rotate(std::chrono::steady_clock::now()));
+    EXPECT_EQ(file_backed_tls.active_certificate_hash(), initial_hash);
+
+    // Disk hot-reload preserves active cert if renewal write is invalid, then stages valid renewed credentials off-thread.
     auto const leaf_key_two = generate_test_ec_key();
     auto const leaf_certificate_two = create_signed_test_certificate("mesh.example.local", root_certificate.get(), root_key.get(), leaf_key_two.get(), -3600L, (86400L * 90L));
 
-    EXPECT_FALSE(file_backed_tls.needs_rotation(std::chrono::steady_clock::now()));
     write_text_file(certificate_path, "partial invalid cert");
     std::filesystem::last_write_time(certificate_path, (std::filesystem::last_write_time(certificate_path) + std::chrono::seconds(5)));
-    EXPECT_TRUE(file_backed_tls.needs_rotation(std::chrono::steady_clock::now()));
+    file_backed_tls.request_reload();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_FALSE(file_backed_tls.needs_rotation(std::chrono::steady_clock::now()));
+    EXPECT_FALSE(file_backed_tls.rotate(std::chrono::steady_clock::now()));
+    EXPECT_EQ(file_backed_tls.active_certificate_hash(), initial_hash);
+
+    // Restore original PEM content with newer mtime and verify rotate() still skips no-op content swaps.
+    write_text_file(certificate_path, original_certificate_pem);
+    write_text_file(private_key_path, original_private_key_pem);
+    std::filesystem::last_write_time(certificate_path, (std::filesystem::last_write_time(certificate_path) + std::chrono::seconds(7)));
     EXPECT_FALSE(file_backed_tls.rotate(std::chrono::steady_clock::now()));
     EXPECT_EQ(file_backed_tls.active_certificate_hash(), initial_hash);
 
@@ -387,14 +416,14 @@ TEST(ReactorAndTlsSuite, TlsCertificateFileBackedCaChainValidationAndHotReload)
     write_text_file(private_key_path, encode_private_key_to_pem(leaf_key_two.get()));
     std::filesystem::last_write_time(certificate_path, (std::filesystem::last_write_time(certificate_path) + std::chrono::seconds(10)));
     std::filesystem::last_write_time(private_key_path, (std::filesystem::last_write_time(private_key_path) + std::chrono::seconds(10)));
-    EXPECT_TRUE(file_backed_tls.needs_rotation(std::chrono::steady_clock::now()));
+    EXPECT_TRUE(wait_for_staged_rotation());
     EXPECT_TRUE(file_backed_tls.rotate(std::chrono::steady_clock::now()));
     EXPECT_FALSE(file_backed_tls.needs_rotation(std::chrono::steady_clock::now()));
     std::optional<CertificateSha256Hash> const reloaded_hash = file_backed_tls.active_certificate_hash();
     ASSERT_TRUE(reloaded_hash.has_value());
     EXPECT_NE(reloaded_hash.value(), initial_hash.value());
 
-    // Same-mtime atomic rename() replacement must still be detected by POSIX stat() inode/ctime metadata.
+    // Same-mtime atomic rename() replacement must still be detected and staged by POSIX stat() inode/ctime metadata.
     auto const original_certificate_mtime = std::filesystem::last_write_time(certificate_path);
     auto const leaf_key_three = generate_test_ec_key();
     auto const leaf_certificate_three = create_signed_test_certificate("mesh.example.local", root_certificate.get(), root_key.get(), leaf_key_three.get(), -3600L, (86400L * 90L));
@@ -406,7 +435,7 @@ TEST(ReactorAndTlsSuite, TlsCertificateFileBackedCaChainValidationAndHotReload)
     std::filesystem::rename(staged_certificate_path, certificate_path);
     std::filesystem::rename(staged_private_key_path, private_key_path);
     EXPECT_EQ(std::filesystem::last_write_time(certificate_path), original_certificate_mtime);
-    EXPECT_TRUE(file_backed_tls.needs_rotation(std::chrono::steady_clock::now()));
+    EXPECT_TRUE(wait_for_staged_rotation());
     EXPECT_TRUE(file_backed_tls.rotate(std::chrono::steady_clock::now()));
     EXPECT_FALSE(file_backed_tls.is_expired());
     EXPECT_TRUE(file_backed_tls.is_expired((std::time(nullptr) + (86400L * 91L))));
@@ -442,6 +471,9 @@ TEST(ReactorAndTlsSuite, NetworkReactorAndCommunicationManagerShutDownWithoutThr
     YAML::Node manager_yaml = YAML::Load("listen_port: " + std::to_string(udp_port) +
                                          "\n"
                                          "listen_address: \"127.0.0.1\"\n"
+                                         "known_peers: []\n"
+                                         "unknown_peers:\n"
+                                         "  allowed: true\n"
                                          "prefer_shared_memory: false\n"
                                          "tls_certificate_path: \"" +
                                          certificate_path.string() +
@@ -492,7 +524,7 @@ TEST(ReactorAndTlsSuite, CommunicationCertificateHashSelfSignedAndRotation)
 
     uint16_t const udp_port = allocate_free_loopback_udp_port();
     std::filesystem::path const configuration_path = (temp_directory / "config.yaml");
-    write_text_file(configuration_path, ("communication:\n  listen_port: " + std::to_string(udp_port) + "\n  listen_address: \"127.0.0.1\"\n  prefer_shared_memory: false\n"));
+    write_text_file(configuration_path, ("communication:\n  listen_port: " + std::to_string(udp_port) + "\n  listen_address: \"127.0.0.1\"\n  known_peers: []\n  unknown_peers:\n    allowed: true\n  prefer_shared_memory: false\n"));
 
     {
         Communication communication(configuration_path);
@@ -506,7 +538,7 @@ TEST(ReactorAndTlsSuite, CommunicationCertificateHashSelfSignedAndRotation)
     }
 
     uint16_t const rotation_udp_port = allocate_free_loopback_udp_port();
-    YAML::Node const manager_yaml = YAML::Load("listen_port: " + std::to_string(rotation_udp_port) + "\nlisten_address: \"127.0.0.1\"\nprefer_shared_memory: false\n");
+    YAML::Node const manager_yaml = YAML::Load("listen_port: " + std::to_string(rotation_udp_port) + "\nlisten_address: \"127.0.0.1\"\nknown_peers: []\nunknown_peers:\n  allowed: true\nprefer_shared_memory: false\n");
     TestCommunicationManager manager{Configuration(manager_yaml)};
 
     CertificateHashSnapshot const initial_snapshot = manager.certificate_hash();
@@ -548,6 +580,9 @@ TEST(ReactorAndTlsSuite, CommunicationManagerCertificateHashFileBackedReloadAndE
     YAML::Node const manager_yaml = YAML::Load("listen_port: " + std::to_string(udp_port) +
                                                "\n"
                                                "listen_address: \"127.0.0.1\"\n"
+                                               "known_peers: []\n"
+                                               "unknown_peers:\n"
+                                               "  allowed: true\n"
                                                "prefer_shared_memory: false\n"
                                                "tls_certificate_path: \"" +
                                                certificate_path.string() +

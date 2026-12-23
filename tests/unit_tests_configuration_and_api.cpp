@@ -42,23 +42,24 @@ TEST(ConfigurationAndApiSuite, ConfigurationYamlValidationAndPeerDeduplication)
     EXPECT_THROW((void)Configuration(temporary_directory), std::runtime_error);
 
     YAML::Node base_node = YAML::Load("listen_port: 35402\n"
-                                      "buffer_size_bytes: 512\n"
-                                      "handshake_timeout_seconds: 5\n"
-                                      "ingress_saturation_drop_threshold: 0.80\n"
-                                      "flow_control_resume_threshold: 0.70\n"
+                                      "listen_address: \"0.0.0.0\"\n"
+                                      "known_peers: []\n"
+                                      "unknown_peers:\n"
+                                      "  allowed: true\n"
+                                      "tuning:\n"
+                                      "  buffer_size_bytes: 512\n"
+                                      "  handshake_timeout_seconds: 5\n"
                                       "unknown_future_section:\n"
                                       "  nested_key: true\n");
     EXPECT_NO_THROW((void)Configuration(base_node));
 
-    YAML::Node bad_buffer = YAML::Load("listen_port: 35403\nbuffer_size_bytes: 256\n");
+    YAML::Node bad_buffer = YAML::Load("listen_port: 35403\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: true\ntuning:\n  buffer_size_bytes: 256\n");
     EXPECT_THROW((void)Configuration(bad_buffer), std::invalid_argument);
 
-    YAML::Node bad_hysteresis = YAML::Load("listen_port: 35404\n"
-                                           "ingress_saturation_drop_threshold: 0.50\n"
-                                           "flow_control_resume_threshold: 0.60\n");
-    EXPECT_THROW((void)Configuration(bad_hysteresis), std::invalid_argument);
-
     YAML::Node plural_limits = YAML::Load("listen_port: 35405\n"
+                                          "listen_address: \"0.0.0.0\"\n"
+                                          "unknown_peers:\n"
+                                          "  allowed: true\n"
                                           "known_peers:\n"
                                           "  - hostname: \"127.0.0.1\"\n"
                                           "    port: 35406\n"
@@ -68,6 +69,9 @@ TEST(ConfigurationAndApiSuite, ConfigurationYamlValidationAndPeerDeduplication)
     EXPECT_THROW((void)Configuration(plural_limits), std::invalid_argument);
 
     YAML::Node bad_strict = YAML::Load("listen_port: 35407\n"
+                                       "listen_address: \"0.0.0.0\"\n"
+                                       "unknown_peers:\n"
+                                       "  allowed: true\n"
                                        "known_peers:\n"
                                        "  - hostname: \"127.0.0.1\"\n"
                                        "    port: 35408\n"
@@ -78,6 +82,9 @@ TEST(ConfigurationAndApiSuite, ConfigurationYamlValidationAndPeerDeduplication)
 
     // Distinct IPv6 literals on identical port are allowed while duplicates are rejected.
     YAML::Node distinct_ipv6 = YAML::Load("listen_port: 35409\n"
+                                          "listen_address: \"0.0.0.0\"\n"
+                                          "unknown_peers:\n"
+                                          "  allowed: true\n"
                                           "known_peers:\n"
                                           "  - hostname: \"::1\"\n"
                                           "    port: 35410\n"
@@ -85,36 +92,54 @@ TEST(ConfigurationAndApiSuite, ConfigurationYamlValidationAndPeerDeduplication)
                                           "    port: 35410\n");
     EXPECT_NO_THROW((void)Configuration(distinct_ipv6));
 
-    // Reassembly chunk pool, preallocated chunk vector, and stream decoder buffer knobs parse and validate cleanly.
+    // Reassembly chunk pool, preallocated chunk vector, and stream decoder buffer knobs parse and validate cleanly under tuning.
     YAML::Node tuned_pools = YAML::Load("listen_port: 35411\n"
-                                        "reassembly_small_chunk_slot_count: 512\n"
-                                        "reassembly_large_chunk_slot_count: 64\n"
-                                        "reassembly_preallocated_chunk_capacity: 128\n"
-                                        "stream_decoder_buffer_capacity: 32\n");
+                                        "listen_address: \"0.0.0.0\"\n"
+                                        "known_peers: []\n"
+                                        "unknown_peers:\n"
+                                        "  allowed: true\n"
+                                        "tuning:\n"
+                                        "  reassembly_small_chunk_slot_count: 512\n"
+                                        "  reassembly_large_chunk_slot_count: 64\n"
+                                        "  reassembly_preallocated_chunk_capacity: 128\n"
+                                        "  stream_decoder_buffer_capacity: 32\n");
     Configuration const parsed_tuned(tuned_pools);
     EXPECT_EQ(parsed_tuned.reassembly_small_chunk_slot_count(), 512U);
     EXPECT_EQ(parsed_tuned.reassembly_large_chunk_slot_count(), 64U);
     EXPECT_EQ(parsed_tuned.reassembly_preallocated_chunk_capacity(), 128U);
     EXPECT_EQ(parsed_tuned.stream_decoder_buffer_capacity(), 32U);
 
-    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35412\nreassembly_small_chunk_slot_count: 0\n")), std::invalid_argument);
-    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35413\nreassembly_large_chunk_slot_count: 0\n")), std::invalid_argument);
-    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35414\nreassembly_preallocated_chunk_capacity: 65537\n")), std::invalid_argument);
-    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35415\nstream_decoder_buffer_capacity: 0\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35412\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: true\ntuning:\n  reassembly_small_chunk_slot_count: 0\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35413\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: true\ntuning:\n  reassembly_large_chunk_slot_count: 0\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35414\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: true\ntuning:\n  reassembly_preallocated_chunk_capacity: 65537\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35415\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: true\ntuning:\n  stream_decoder_buffer_capacity: 0\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35415\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: true\ntuning: 123\n")), std::invalid_argument);
 
     // Optional TLS file paths validate cleanly.
     EXPECT_TRUE(parsed_tuned.tls_certificate_path().empty());
     EXPECT_TRUE(parsed_tuned.tls_private_key_path().empty());
 
     YAML::Node custom_tls = YAML::Load("listen_port: 35416\n"
+                                       "listen_address: \"0.0.0.0\"\n"
+                                       "known_peers: []\n"
+                                       "unknown_peers:\n"
+                                       "  allowed: true\n"
                                        "tls_certificate_path: \"/tmp/fullchain.pem\"\n"
                                        "tls_private_key_path: \"/tmp/privkey.pem\"\n");
     Configuration const parsed_custom_tls(custom_tls);
     EXPECT_EQ(parsed_custom_tls.tls_certificate_path(), "/tmp/fullchain.pem");
     EXPECT_EQ(parsed_custom_tls.tls_private_key_path(), "/tmp/privkey.pem");
 
-    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35417\ntls_certificate_path: \"/tmp/only_cert.pem\"\n")), std::invalid_argument);
-    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35418\ntls_private_key_path: \"/tmp/only_key.pem\"\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35417\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: true\ntls_certificate_path: \"/tmp/only_cert.pem\"\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35418\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: true\ntls_private_key_path: \"/tmp/only_key.pem\"\n")), std::invalid_argument);
+
+    // Required top-level fields must be present and valid.
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: true\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35419\nknown_peers: []\nunknown_peers:\n  allowed: true\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35420\nlisten_address: \"0.0.0.0\"\nunknown_peers:\n  allowed: true\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35421\nlisten_address: \"0.0.0.0\"\nknown_peers: null\nunknown_peers:\n  allowed: true\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35422\nlisten_address: \"0.0.0.0\"\nknown_peers: []\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35423\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  limit:\n    incoming:\n      allow: [\"a\"]\n")), std::invalid_argument);
 }
 
 /**
@@ -199,15 +224,23 @@ TEST(ConfigurationAndApiSuite, ScheduledEventManagerPeriodicExecutionAndExceptio
  */
 TEST(ConfigurationAndApiSuite, UnknownPeersConfigurationParsingAndValidation)
 {
-    YAML::Node const default_yaml = YAML::Load("listen_port: 35210\n");
-    Configuration const default_configuration(default_yaml);
-    EXPECT_TRUE(default_configuration.allow_unknown_peers());
-    EXPECT_FALSE(default_configuration.unknown_peer_limit().incoming.has_restrictions());
-    EXPECT_FALSE(default_configuration.unknown_peer_limit().passing.has_restrictions());
-    EXPECT_FALSE(default_configuration.unknown_peer_limit().outgoing.has_restrictions());
+    YAML::Node const permissive_yaml = YAML::Load("listen_port: 35210\n"
+                                                  "listen_address: \"0.0.0.0\"\n"
+                                                  "known_peers: []\n"
+                                                  "unknown_peers:\n"
+                                                  "  allowed: true\n");
+    Configuration const permissive_configuration(permissive_yaml);
+    EXPECT_TRUE(permissive_configuration.allow_unknown_peers());
+    EXPECT_FALSE(permissive_configuration.unknown_peer_limit().incoming.has_restrictions());
+    EXPECT_FALSE(permissive_configuration.unknown_peer_limit().passing.has_restrictions());
+    EXPECT_FALSE(permissive_configuration.unknown_peer_limit().outgoing.has_restrictions());
 
     YAML::Node const restricted_yaml = YAML::Load("communication:\n"
                                                   "  listen_port: 35211\n"
+                                                  "  listen_address: \"0.0.0.0\"\n"
+                                                  "  known_peers:\n"
+                                                  "    - hostname: \"127.0.0.1\"\n"
+                                                  "      port: 35213\n"
                                                   "  unknown_peers:\n"
                                                   "    allowed: false\n"
                                                   "    limit:\n"
@@ -231,11 +264,12 @@ TEST(ConfigurationAndApiSuite, UnknownPeersConfigurationParsingAndValidation)
     EXPECT_TRUE(restricted_configuration.unknown_peer_limit().outgoing.is_allowed("control/status"));
     EXPECT_FALSE(restricted_configuration.unknown_peer_limit().outgoing.is_allowed("control/other"));
 
-    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers: 123\n")), std::invalid_argument);
-    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers:\n  bogus: true\n")), std::invalid_argument);
-    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers:\n  allowed: [1, 2]\n")), std::invalid_argument);
-    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers:\n  allowed: not_a_bool\n")), std::invalid_argument);
-    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nunknown_peers:\n  limit:\n    incoming:\n      allow: [\"a\"]\n      disallow: [\"b\"]\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers: 123\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  bogus: true\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: [1, 2]\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: not_a_bool\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35212\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: true\n  limit:\n    incoming:\n      allow: [\"a\"]\n      disallow: [\"b\"]\n")), std::invalid_argument);
+    EXPECT_THROW((void)Configuration(YAML::Load("listen_port: 35214\nlisten_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: false\n")), std::invalid_argument);
 }
 
 /**
@@ -319,6 +353,9 @@ TEST(ConfigurationAndApiSuite, SubjectFilterRegexMatchingAndValidation)
 
     EXPECT_THROW((void)Configuration(YAML::Load("communication:\n"
                                                 "  listen_port: 35219\n"
+                                                "  listen_address: \"0.0.0.0\"\n"
+                                                "  unknown_peers:\n"
+                                                "    allowed: true\n"
                                                 "  known_peers:\n"
                                                 "    - hostname: \"127.0.0.1\"\n"
                                                 "      port: 35220\n"
@@ -330,6 +367,7 @@ TEST(ConfigurationAndApiSuite, SubjectFilterRegexMatchingAndValidation)
 
     YAML::Node const valid_yaml = YAML::Load("communication:\n"
                                              "  listen_port: 35220\n"
+                                             "  listen_address: \"0.0.0.0\"\n"
                                              "  known_peers:\n"
                                              "    - hostname: \"127.0.0.1\"\n"
                                              "      port: 35221\n"
@@ -356,6 +394,9 @@ TEST(ConfigurationAndApiSuite, SubjectFilterRegexMatchingAndValidation)
 
     EXPECT_THROW((void)Configuration(YAML::Load("communication:\n"
                                                 "  listen_port: 35222\n"
+                                                "  listen_address: \"0.0.0.0\"\n"
+                                                "  unknown_peers:\n"
+                                                "    allowed: true\n"
                                                 "  known_peers:\n"
                                                 "    - hostname: \"127.0.0.1\"\n"
                                                 "      port: 35223\n"
@@ -367,6 +408,8 @@ TEST(ConfigurationAndApiSuite, SubjectFilterRegexMatchingAndValidation)
 
     EXPECT_THROW((void)Configuration(YAML::Load("communication:\n"
                                                 "  listen_port: 35224\n"
+                                                "  listen_address: \"0.0.0.0\"\n"
+                                                "  known_peers: []\n"
                                                 "  unknown_peers:\n"
                                                 "    allowed: true\n"
                                                 "    limit:\n"
@@ -377,7 +420,10 @@ TEST(ConfigurationAndApiSuite, SubjectFilterRegexMatchingAndValidation)
 
     EXPECT_THROW((void)Configuration(YAML::Load("communication:\n"
                                                 "  listen_port: 35225\n"
+                                                "  listen_address: \"0.0.0.0\"\n"
+                                                "  known_peers: []\n"
                                                 "  unknown_peers:\n"
+                                                "    allowed: true\n"
                                                 "    limit:\n"
                                                 "      incoming:\n"
                                                 "        allow:\n"
@@ -386,7 +432,10 @@ TEST(ConfigurationAndApiSuite, SubjectFilterRegexMatchingAndValidation)
 
     EXPECT_THROW((void)Configuration(YAML::Load("communication:\n"
                                                 "  listen_port: 35226\n"
+                                                "  listen_address: \"0.0.0.0\"\n"
+                                                "  known_peers: []\n"
                                                 "  unknown_peers:\n"
+                                                "    allowed: true\n"
                                                 "    limit:\n"
                                                 "      incoming:\n"
                                                 "        allow:\n"
@@ -395,11 +444,104 @@ TEST(ConfigurationAndApiSuite, SubjectFilterRegexMatchingAndValidation)
 
     EXPECT_THROW((void)Configuration(YAML::Load("communication:\n"
                                                 "  listen_port: 35227\n"
+                                                "  listen_address: \"0.0.0.0\"\n"
+                                                "  known_peers: []\n"
                                                 "  unknown_peers:\n"
+                                                "    allowed: true\n"
                                                 "    limit:\n"
                                                 "      incoming:\n"
                                                 "        allow:\n"
                                                 "          - regex: \"^a$\"\n"
                                                 "            extra: true\n")),
                  std::invalid_argument);
+}
+
+/**
+ * @brief Verify omitted tuning parameters scale safely from core configuration values while honoring explicit overrides.
+ */
+TEST(ConfigurationAndApiSuite, ConfigurationSmartOmittedDefaultsAndExplicitOverrides)
+{
+    std::string const required_prefix = "listen_address: \"0.0.0.0\"\nknown_peers: []\nunknown_peers:\n  allowed: true\n";
+
+    Configuration const baseline_configuration(YAML::Load(("listen_port: 35430\n" + required_prefix)));
+    EXPECT_EQ(baseline_configuration.maximum_pending_packets_per_peer(), 1024U);
+    EXPECT_EQ(baseline_configuration.unreliable_stagnation_timeout_milliseconds(), 100U);
+    EXPECT_EQ(baseline_configuration.message_descriptor_pool_capacity(), 4096U);
+    EXPECT_EQ(baseline_configuration.stream_decoder_buffer_capacity(), 64U);
+    EXPECT_EQ(baseline_configuration.reassembly_small_chunk_slot_count(), 4096U);
+    EXPECT_EQ(baseline_configuration.reassembly_large_chunk_slot_count(), 128U);
+
+    // Flat top-level tuning keys outside tuning: are ignored and do not override tuning defaults.
+    Configuration const flat_ignored_configuration(YAML::Load(("listen_port: 35429\n" + required_prefix + "buffer_size_bytes: 1024\narena_size_bytes: 1048576\nhandshake_timeout_seconds: 99\n")));
+    EXPECT_EQ(flat_ignored_configuration.buffer_size_bytes(), 65536U);
+    EXPECT_EQ(flat_ignored_configuration.arena_size_bytes(), (64ULL * 1024ULL * 1024ULL));
+    EXPECT_EQ(flat_ignored_configuration.handshake_timeout_seconds(), 10U);
+
+    // 1. maximum_pending_packets_per_peer scales to 2x maximum message chunks when omitted, and honors explicit values.
+    Configuration const large_message_derived(YAML::Load(("listen_port: 35431\n" + required_prefix + "tuning:\n  maximum_message_size_bytes: 134217728\n")));
+    EXPECT_EQ(large_message_derived.maximum_pending_packets_per_peer(), 4096U);
+
+    Configuration const large_message_explicit(YAML::Load(("listen_port: 35432\n" + required_prefix + "tuning:\n  maximum_message_size_bytes: 134217728\n  maximum_pending_packets_per_peer: 512\n")));
+    EXPECT_EQ(large_message_explicit.maximum_pending_packets_per_peer(), 512U);
+
+    // 2. unreliable_stagnation_timeout_milliseconds scales to 2x unreliable_reassembly_timeout_milliseconds when omitted.
+    Configuration const wan_timeout_derived(YAML::Load(("listen_port: 35433\n" + required_prefix + "tuning:\n  unreliable_reassembly_timeout_milliseconds: 250\n")));
+    EXPECT_EQ(wan_timeout_derived.unreliable_stagnation_timeout_milliseconds(), 500U);
+
+    Configuration const wan_timeout_explicit(YAML::Load(("listen_port: 35434\n" + required_prefix + "tuning:\n  unreliable_reassembly_timeout_milliseconds: 250\n  unreliable_stagnation_timeout_milliseconds: 120\n")));
+    EXPECT_EQ(wan_timeout_explicit.unreliable_stagnation_timeout_milliseconds(), 120U);
+
+    // 3. message_descriptor_pool_capacity scales up to cover large arenas when omitted.
+    Configuration const large_arena_derived(YAML::Load(("listen_port: 35435\n" + required_prefix + "tuning:\n  arena_size_bytes: 536870912\n")));
+    EXPECT_EQ(large_arena_derived.message_descriptor_pool_capacity(), 8192U);
+
+    Configuration const large_arena_explicit(YAML::Load(("listen_port: 35436\n" + required_prefix + "tuning:\n  arena_size_bytes: 536870912\n  message_descriptor_pool_capacity: 2048\n")));
+    EXPECT_EQ(large_arena_explicit.message_descriptor_pool_capacity(), 2048U);
+
+    // 4. stream_decoder_buffer_capacity scales with known_peers * (reliable_stream_pool_size + 1) when omitted.
+    std::string twenty_peers_yaml = "listen_port: 35437\nlisten_address: \"0.0.0.0\"\nunknown_peers:\n  allowed: true\nknown_peers:\n";
+    for (uint16_t peer_index = 0U; peer_index < 20U; ++peer_index)
+        twenty_peers_yaml += ("  - \"127.0.0.1:" + std::to_string((36000U + peer_index)) + "\"\n");
+
+    Configuration const many_peers_derived(YAML::Load((twenty_peers_yaml + "tuning:\n  reliable_stream_pool_size: 4\n")));
+    EXPECT_EQ(many_peers_derived.stream_decoder_buffer_capacity(), 100U);
+
+    Configuration const many_peers_explicit(YAML::Load((twenty_peers_yaml + "tuning:\n  reliable_stream_pool_size: 4\n  stream_decoder_buffer_capacity: 48\n")));
+    EXPECT_EQ(many_peers_explicit.stream_decoder_buffer_capacity(), 48U);
+
+    // 5. Small arenas retain safe fixed reassembly small/large chunk slot defaults when omitted while honoring explicit values.
+    Configuration const small_arena_derived(YAML::Load(("listen_port: 35438\n" + required_prefix + "tuning:\n  arena_size_bytes: 1048576\n  buffer_size_bytes: 600000\n")));
+    EXPECT_EQ(small_arena_derived.reassembly_small_chunk_slot_count(), 4096U);
+    EXPECT_EQ(small_arena_derived.reassembly_large_chunk_slot_count(), 128U);
+
+    Configuration const small_arena_explicit(YAML::Load(("listen_port: 35439\n" + required_prefix + "tuning:\n  arena_size_bytes: 1048576\n  buffer_size_bytes: 600000\n  reassembly_small_chunk_slot_count: 1500\n  reassembly_large_chunk_slot_count: 16\n")));
+    EXPECT_EQ(small_arena_explicit.reassembly_small_chunk_slot_count(), 1500U);
+    EXPECT_EQ(small_arena_explicit.reassembly_large_chunk_slot_count(), 16U);
+
+    // Zero buffer_size_bytes still fails validation cleanly without division by zero during omitted-default computation.
+    EXPECT_THROW((void)Configuration(YAML::Load(("listen_port: 35440\n" + required_prefix + "tuning:\n  buffer_size_bytes: 0\n"))), std::invalid_argument);
+}
+
+/**
+ * @brief Verify Communication::process accepts std::chrono durations alongside uint32_t milliseconds.
+ */
+TEST(ConfigurationAndApiSuite, ProcessSupportsChronoDurationOverloads)
+{
+    std::filesystem::path const configuration_path = create_test_configuration("process_chrono_overloads.yaml", 35441U, 4U, 65536U, 4U, 64U);
+
+    {
+        Communication communication(configuration_path);
+        EXPECT_FALSE(communication.process());
+        EXPECT_FALSE(communication.process(0U));
+        EXPECT_FALSE(communication.process(std::chrono::milliseconds(0)));
+        EXPECT_FALSE(communication.process(std::chrono::seconds(0)));
+        EXPECT_FALSE(communication.process(std::chrono::milliseconds(-50)));
+        EXPECT_FALSE(communication.process(std::chrono::duration<double>(-1.0)));
+        EXPECT_FALSE(communication.process(std::chrono::microseconds(500)));
+        EXPECT_FALSE(communication.process(std::chrono::nanoseconds(1)));
+        EXPECT_FALSE(communication.process(std::chrono::milliseconds(5)));
+        EXPECT_FALSE(communication.process(std::chrono::duration<double>(0.005)));
+    }
+
+    std::filesystem::remove(configuration_path);
 }

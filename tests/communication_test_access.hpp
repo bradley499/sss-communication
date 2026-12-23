@@ -228,7 +228,7 @@ namespace sss::communication
                 return false;
             }
 
-            if (manager.m_configuration.enable_ingress_saturation_drop() && (statistics.saturation_ratio >= manager.m_configuration.ingress_saturation_drop_threshold()))
+            if (Configuration::ENABLE_INGRESS_SATURATION_DROP && (statistics.saturation_ratio >= Configuration::INGRESS_SATURATION_DROP_THRESHOLD))
             {
                 if ((chunk_index > 0U) && !core::MeshCoreTestAccess::has_active_reassembly_context(manager.m_mesh_core.core(), source_identifier, sequence_number))
                     return false;
