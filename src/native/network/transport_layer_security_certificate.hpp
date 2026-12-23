@@ -120,7 +120,7 @@ namespace sss::communication
     };
 
     /**
-     * @brief Self-signed in-memory TLS credential manager with proactive double-buffered pre-rotation.
+     * @brief TLS credential manager with double-buffered background staging for self-signed and file-backed modes.
      */
     class TransportLayerSecurityCertificate
     {
@@ -146,6 +146,11 @@ namespace sss::communication
         std::chrono::seconds m_rotation_interval;
 
         /**
+         * @brief Background file metadata polling interval for FILE_BACKED mode (default 60 seconds).
+         */
+        std::chrono::milliseconds m_file_poll_interval;
+
+        /**
          * @brief Filesystem path to PEM certificate chain when in FILE_BACKED mode.
          */
         std::filesystem::path m_certificate_path;
@@ -164,6 +169,16 @@ namespace sss::communication
          * @brief Last observed POSIX file identity of m_private_key_path.
          */
         CertificateFileIdentity m_private_key_file_identity;
+
+        /**
+         * @brief POSIX file identity of m_certificate_path matching m_staged_credentials.
+         */
+        CertificateFileIdentity m_staged_certificate_file_identity;
+
+        /**
+         * @brief POSIX file identity of m_private_key_path matching m_staged_credentials.
+         */
+        CertificateFileIdentity m_staged_private_key_file_identity;
 
         /**
          * @brief Currently active TLS credentials in RAM.
@@ -191,6 +206,11 @@ namespace sss::communication
         std::condition_variable_any m_worker_condition_variable;
 
         /**
+         * @brief Flag requesting an immediate background file check in FILE_BACKED mode.
+         */
+        bool m_reload_requested;
+
+        /**
          * @brief Flag indicating background worker thread must terminate.
          */
         std::atomic<bool> m_stop_worker;
@@ -201,9 +221,19 @@ namespace sss::communication
         std::thread m_worker_thread;
 
         /**
-         * @brief Background worker loop executing proactive generation ahead of deadline.
+         * @brief Background worker loop dispatching to self-signed generation or file-backed reload staging.
          */
         void background_worker_loop();
+
+        /**
+         * @brief Background worker loop executing proactive self-signed generation ahead of deadline.
+         */
+        void run_self_signed_worker_loop();
+
+        /**
+         * @brief Background worker loop polling certificate and key files and pre-staging validated reloads.
+         */
+        void run_file_backed_worker_loop();
 
         /**
          * @brief Query the host operating system's configured network hostname.
@@ -248,9 +278,10 @@ namespace sss::communication
          * @brief Construct TLS credential manager backed by external PEM certificate chain and private key files.
          * @param certificate_path Filesystem path to PEM leaf or fullchain certificate.
          * @param private_key_path Filesystem path to PEM private key.
+         * @param file_poll_interval Background file metadata polling interval (default 60 seconds).
          * @throws std::runtime_error If either file is missing, invalid, expired, or key-mismatched.
          */
-        explicit TransportLayerSecurityCertificate(std::filesystem::path const &certificate_path, std::filesystem::path const &private_key_path);
+        explicit TransportLayerSecurityCertificate(std::filesystem::path const &certificate_path, std::filesystem::path const &private_key_path, std::chrono::milliseconds const file_poll_interval = std::chrono::seconds(60));
 
         /**
          * @brief Destruct manager and join background worker thread.
@@ -301,17 +332,22 @@ namespace sss::communication
         [[nodiscard]] std::shared_ptr<TransportLayerSecurityCredentials const> active_credentials() const noexcept;
 
         /**
-         * @brief Check if active certificate has reached or exceeded its rotation threshold.
+         * @brief Check if active certificate has reached its rotation threshold or has pre-staged file-backed credentials ready.
          * @param current_time Monotonic clock time point.
-         * @returns True if rotation is required, false otherwise.
+         * @returns True if rotation swap is ready, false otherwise.
          */
         [[nodiscard]] bool needs_rotation(std::chrono::steady_clock::time_point const current_time) const noexcept;
 
         /**
-         * @brief Perform O(1) atomic rotation swap on the reactor thread (< 1 microsecond).
+         * @brief Wake the background worker to perform an immediate off-thread file check in FILE_BACKED mode.
+         */
+        void request_reload() noexcept;
+
+        /**
+         * @brief Swap in pre-staged credentials in O(1) on the reactor thread, with fallback load when unstaged.
          * @param current_time Monotonic clock time point.
-         * @returns True if rotated successfully, false otherwise.
-         * @throws std::runtime_error If certificate or private key generation fails.
+         * @returns True if credentials changed and rotated successfully, false otherwise.
+         * @throws std::runtime_error If self-signed certificate or private key generation fails.
          */
         bool rotate(std::chrono::steady_clock::time_point const current_time);
 
