@@ -261,6 +261,7 @@ namespace sss::communication::core
         }
 
         ReassemblyContext *const target_context = this->m_active_contexts[entry_index].context;
+        std::size_t const previous_received_count = target_context->received_chunks_count();
         bool const chunk_valid = target_context->add_chunk(chunk_index, payload_data, payload_size, subject, timestamp_milliseconds);
         if (!chunk_valid)
         {
@@ -268,6 +269,9 @@ namespace sss::communication::core
             this->erase_context_at_locked(entry_index);
             return this->m_active_contexts.size();
         }
+
+        if (target_context->received_chunks_count() > previous_received_count)
+            target_context->update_last_activity_time(current_time);
 
         accepted = true;
         return entry_index;
@@ -377,11 +381,11 @@ namespace sss::communication::core
         {
             ActiveReassemblyEntry const entry = this->m_active_contexts[entry_index];
             ReassemblyContext *const reassembly_context = entry.context;
-            if ((reassembly_context != nullptr) && (current_time >= reassembly_context->creation_time()))
+            if ((reassembly_context != nullptr) && (current_time >= reassembly_context->last_activity_time()))
             {
                 ReliabilityMode const mode = reassembly_context->reliability_mode();
                 int64_t const timeout_milliseconds = static_cast<int64_t>(((mode == ReliabilityMode::RELIABLE) ? this->m_reliable_reassembly_timeout_milliseconds : this->m_unreliable_reassembly_timeout_milliseconds));
-                auto const elapsed_milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>((current_time - reassembly_context->creation_time())).count();
+                auto const elapsed_milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(current_time - reassembly_context->last_activity_time()).count();
 
                 if (elapsed_milliseconds >= timeout_milliseconds)
                 {

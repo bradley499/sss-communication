@@ -102,6 +102,11 @@ namespace sss::communication::core
         std::chrono::steady_clock::time_point m_creation_time;
 
         /**
+         * @brief Monotonic clock time point when the most recent unique chunk was accepted.
+         */
+        std::chrono::steady_clock::time_point m_last_activity_time;
+
+        /**
          * @brief Associated transport child stream handle.
          */
         TransportHandle m_stream_handle;
@@ -326,6 +331,18 @@ namespace sss::communication::core
          * @returns Monotonic time point.
          */
         [[nodiscard]] std::chrono::steady_clock::time_point creation_time() const noexcept;
+
+        /**
+         * @brief Retrieve the monotonic clock timestamp of the most recent accepted chunk.
+         * @returns Monotonic timestamp of the latest chunk activity.
+         */
+        [[nodiscard]] std::chrono::steady_clock::time_point last_activity_time() const noexcept;
+
+        /**
+         * @brief Advance the latest chunk activity timestamp when forward progress occurs.
+         * @param activity_time Monotonic clock timestamp of the newly accepted chunk.
+         */
+        void update_last_activity_time(std::chrono::steady_clock::time_point const activity_time) noexcept;
 
         /**
          * @brief Get the associated stream transport handle.

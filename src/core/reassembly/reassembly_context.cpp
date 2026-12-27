@@ -16,6 +16,7 @@ namespace sss::communication::core
           m_reliability_mode(ReliabilityMode::UNRELIABLE),
           m_timestamp_milliseconds(0),
           m_creation_time(),
+          m_last_activity_time(),
           m_stream_handle(TransportHandle::INVALID),
           m_inline_chunk_threshold(MAXIMUM_INLINE_CHUNK_STORAGE_CAPACITY),
           m_maximum_message_size_bytes(DEFAULT_REASSEMBLY_MAXIMUM_MESSAGE_SIZE_BYTES),
@@ -40,6 +41,7 @@ namespace sss::communication::core
           m_reliability_mode(reliability_mode),
           m_timestamp_milliseconds(0),
           m_creation_time(creation_time),
+          m_last_activity_time(creation_time),
           m_stream_handle(stream_handle),
           m_inline_chunk_threshold(inline_chunk_threshold),
           m_maximum_message_size_bytes(maximum_message_size_bytes),
@@ -71,6 +73,7 @@ namespace sss::communication::core
           m_reliability_mode(other.m_reliability_mode),
           m_timestamp_milliseconds(other.m_timestamp_milliseconds),
           m_creation_time(other.m_creation_time),
+          m_last_activity_time(other.m_last_activity_time),
           m_stream_handle(other.m_stream_handle),
           m_inline_chunk_threshold(other.m_inline_chunk_threshold),
           m_maximum_message_size_bytes(other.m_maximum_message_size_bytes),
@@ -119,6 +122,7 @@ namespace sss::communication::core
             this->m_reliability_mode = other.m_reliability_mode;
             this->m_timestamp_milliseconds = other.m_timestamp_milliseconds;
             this->m_creation_time = other.m_creation_time;
+            this->m_last_activity_time = other.m_last_activity_time;
             this->m_stream_handle = other.m_stream_handle;
             this->m_inline_chunk_threshold = other.m_inline_chunk_threshold;
             this->m_maximum_message_size_bytes = other.m_maximum_message_size_bytes;
@@ -290,6 +294,7 @@ namespace sss::communication::core
         this->m_reliability_mode = reliability_mode;
         this->m_timestamp_milliseconds = 0;
         this->m_creation_time = creation_time;
+        this->m_last_activity_time = creation_time;
         this->m_stream_handle = stream_handle;
         this->m_inline_chunk_threshold = inline_chunk_threshold;
         this->m_maximum_message_size_bytes = maximum_message_size_bytes;
@@ -393,6 +398,17 @@ namespace sss::communication::core
     std::chrono::steady_clock::time_point ReassemblyContext::creation_time() const noexcept
     {
         return this->m_creation_time;
+    }
+
+    std::chrono::steady_clock::time_point ReassemblyContext::last_activity_time() const noexcept
+    {
+        return this->m_last_activity_time;
+    }
+
+    void ReassemblyContext::update_last_activity_time(std::chrono::steady_clock::time_point const activity_time) noexcept
+    {
+        if (activity_time > this->m_last_activity_time)
+            this->m_last_activity_time = activity_time;
     }
 
     TransportHandle ReassemblyContext::stream_handle() const noexcept
