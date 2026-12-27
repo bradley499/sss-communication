@@ -24,6 +24,11 @@ jobs:
           sudo apt-get update
           grep -v '^#' DEPENDENCIES | xargs sudo apt-get install -y
 
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "latest"
+
       - name: Configure CMake
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
@@ -45,6 +50,7 @@ jobs:
           name: Release v${{ steps.cmake_version.outputs.version }}
           files: |
             build/*.deb
+            build/typescript/*.tgz
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
