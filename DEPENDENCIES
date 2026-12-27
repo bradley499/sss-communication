@@ -7,3 +7,6 @@ libnanopb-dev
 libpcre2-dev
 libyaml-cpp-dev
 nanopb
+nodejs
+npm
+# zig

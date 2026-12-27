@@ -25,6 +25,21 @@ namespace sss::communication
         constexpr std::size_t UNRELIABLE_BATCH_CHUNK_LIMIT = 32;
 
         /**
+         * @brief Minimum available transmit credit required before issuing a reliable QUIC stream write so raw credit never drops into libwebsockets' 1..2 byte non-skint spin range.
+         */
+        constexpr int MINIMUM_RELIABLE_WRITE_CREDIT_BYTES = 8;
+
+        /**
+         * @brief Credit threshold covering libwebsockets' single-MTU headroom floor during congestion throttling.
+         */
+        constexpr int RELIABLE_CONGESTION_FLOOR_CREDIT_BYTES = 1500;
+
+        /**
+         * @brief Chunk threshold above which a reliable message is treated as bulk (~1 MB at 64 KB chunks).
+         */
+        constexpr uint32_t RELIABLE_BULK_MESSAGE_CHUNK_THRESHOLD = 16U;
+
+        /**
          * @brief Check whether a wire chunk transmits over a dedicated reliable child stream.
          * @param descriptor Chunk descriptor to inspect.
          * @param session Owning peer session.
@@ -34,6 +49,28 @@ namespace sss::communication
         {
             return ((descriptor.reliability_mode() == ReliabilityMode::RELIABLE) && session.is_handshake_completed() && (descriptor.sequence_number() > 0));
         }
+
+        /**
+         * @brief Check whether a reliable message descriptor exceeds the bulk chunk threshold.
+         * @param descriptor Chunk descriptor to inspect.
+         * @returns True if the parent message contains more chunks than the bulk threshold.
+         */
+        bool is_bulk_reliable_chunk(MessageDescriptor const &descriptor) noexcept
+        {
+            return (descriptor.total_chunks() > RELIABLE_BULK_MESSAGE_CHUNK_THRESHOLD);
+        }
+
+        /**
+         * @brief Check whether a candidate chunk on an idle lane is blocked by an active bulk message on another lane.
+         * @param session Owning peer session.
+         * @param lane Target reliable stream lane state.
+         * @param candidate Candidate chunk descriptor awaiting transmission.
+         * @returns True if the candidate must wait for the active bulk sequence to complete.
+         */
+        bool is_lane_bulk_blocked(PeerSession const &session, ReliableStreamLane const &lane, MessageDescriptor const &candidate) noexcept
+        {
+            return ((lane.active_sequence_number == 0) && is_bulk_reliable_chunk(candidate) && session.has_active_bulk_lane());
+        }
     } // namespace
 
     PeerTransmitter::PeerTransmitter(TransportServices &context, PeerTable &session_store, MeshConnectionHost &connection_host)
@@ -42,6 +79,47 @@ namespace sss::communication
           m_connection_host(connection_host),
           m_pending_acknowledgments()
     {
+    }
+
+    std::size_t PeerTransmitter::calculate_reliable_write_length(std::size_t const remaining_bytes, int const available_credit) noexcept
+    {
+        if ((remaining_bytes == 0U) || (available_credit < MINIMUM_RELIABLE_WRITE_CREDIT_BYTES))
+            return 0U;
+
+        return std::min(remaining_bytes, static_cast<std::size_t>(available_credit));
+    }
+
+    PendingWriteTargets PeerTransmitter::collect_pending_write_targets(PeerSession const &session)
+    {
+        PendingWriteTargets targets;
+        session.for_each_queued_chunk(
+            [&session, &targets](std::shared_ptr<MessageDescriptor> const &candidate)
+            {
+                if (candidate == nullptr)
+                    return;
+
+                if (!is_reliable_stream_chunk(*(candidate.get()), session))
+                {
+                    targets.needs_control_write = true;
+                    return;
+                }
+
+                std::size_t const lane_index = session.resolve_lane_index(*(candidate.get()));
+                ReliableStreamLane const &lane = session.reliable_stream_lane(lane_index);
+                if (is_lane_bulk_blocked(session, lane, *(candidate.get())))
+                    return;
+
+                if (lane.stream_handle != core::TransportHandle::INVALID)
+                {
+                    if (std::find(targets.reliable_stream_handles.begin(), targets.reliable_stream_handles.end(), lane.stream_handle) == targets.reliable_stream_handles.end())
+                        targets.reliable_stream_handles.push_back(lane.stream_handle);
+                }
+                else
+                {
+                    targets.needs_control_write = true;
+                }
+            });
+        return targets;
     }
 
     void PeerTransmitter::pump_peer_transmission(core::TransportHandle const websocket_instance)
@@ -102,7 +180,10 @@ namespace sss::communication
                         return;
 
                     ReliableStreamLane const &lane = session->reliable_stream_lane(lane_index);
-                    bool const lane_eligible = ((lane.active_sequence_number == 0) || ((lane.active_sequence_number == candidate->sequence_number()) && (lane.active_source_identifier == candidate->source_node_identifier())));
+                    bool const lane_is_idle = (lane.active_sequence_number == 0);
+                    bool const matches_active_lane = ((lane.active_sequence_number == candidate->sequence_number()) && (lane.active_source_identifier == candidate->source_node_identifier()));
+                    bool const bulk_blocked = is_lane_bulk_blocked(*session, lane, *(candidate.get()));
+                    bool const lane_eligible = ((lane_is_idle && !bulk_blocked) || matches_active_lane);
                     if (!lane_eligible)
                         return;
 
@@ -180,11 +261,10 @@ namespace sss::communication
                 if (stream == core::TransportHandle::INVALID)
                 {
                     stalled_lanes.push_back(selected_lane_index);
-                    this->m_context.reactor().request_write(session_websocket_instance);
                     continue;
                 }
                 if (lane.active_sequence_number == 0)
-                    session->bind_lane_sequence(selected_lane_index, selected_chunk->sequence_number(), selected_chunk->source_node_identifier());
+                    session->bind_lane_sequence(selected_lane_index, selected_chunk->sequence_number(), selected_chunk->source_node_identifier(), is_bulk_reliable_chunk(*(selected_chunk.get())));
                 cursor_lane = selected_lane_index;
                 session->bind_active_chunk(selected_chunk.get(), cursor_lane);
                 write_target = stream;
@@ -213,19 +293,25 @@ namespace sss::communication
 
             uint8_t const *const buffer_pointer = (selected_chunk->wire_pointer() + bytes_already_sent);
             std::size_t const remaining_bytes = (selected_chunk->wire_length() - bytes_already_sent);
+            std::size_t write_length = remaining_bytes;
 
             if (selected_is_reliable_lane && this->m_context.reactor().is_active_handle(write_target))
             {
                 int const available_credit = this->m_context.reactor().stream_tx_credit(write_target);
-                if (available_credit <= 0)
+                write_length = PeerTransmitter::calculate_reliable_write_length(remaining_bytes, available_credit);
+                if (write_length == 0U)
                 {
                     stalled_lanes.push_back(selected_lane_index);
-                    this->m_context.reactor().request_write(write_target);
+                    continue;
+                }
+                if ((batch_count > 0U) && (available_credit <= RELIABLE_CONGESTION_FLOOR_CREDIT_BYTES) && (remaining_bytes > write_length))
+                {
+                    stalled_lanes.push_back(selected_lane_index);
                     continue;
                 }
             }
 
-            int const written_bytes = this->m_context.reactor().write_wire_data(write_target, buffer_pointer, remaining_bytes, false);
+            int const written_bytes = this->m_context.reactor().write_wire_data(write_target, buffer_pointer, write_length, false);
             if (written_bytes < 0)
             {
                 if (write_target != session_websocket_instance)
@@ -272,7 +358,18 @@ namespace sss::communication
         }
 
         if ((session != nullptr) && !session->empty())
-            session->request_write();
+        {
+            PendingWriteTargets const write_targets = PeerTransmitter::collect_pending_write_targets(*session);
+            if (write_targets.needs_control_write)
+                this->m_context.reactor().request_write(session_websocket_instance);
+
+            for (core::TransportHandle const stream_handle : write_targets.reliable_stream_handles)
+            {
+                bool const has_credit = (!this->m_context.reactor().is_active_handle(stream_handle) || (PeerTransmitter::calculate_reliable_write_length(1U, this->m_context.reactor().stream_tx_credit(stream_handle)) > 0U));
+                if (has_credit)
+                    this->m_context.reactor().request_write(stream_handle);
+            }
+        }
     }
 
     bool PeerTransmitter::send_shared_memory_signal_to_peer(PeerSession *const target_session, NodeIdentifier const &target_peer_identifier, SharedMemorySignalPacket const &packet)

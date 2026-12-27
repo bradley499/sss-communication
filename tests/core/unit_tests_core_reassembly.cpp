@@ -298,6 +298,55 @@ namespace sss::communication::core
     }
 
     /**
+     * @brief Verify unique chunk progress refreshes reliable reassembly expiry while duplicate chunks do not.
+     */
+    TEST(CoreReassemblySuite, ReassemblyManagerActiveChunkProgressRefreshesExpirationTimer)
+    {
+        MemoryArena arena(1024 * 1024, 4096, 1024 * 1024);
+        SequenceCacheTable drop_table(32);
+        ReassemblyManager reassembly_manager(arena, 64, 50, 500, MAXIMUM_INLINE_CHUNK_STORAGE_CAPACITY, 16, DEFAULT_REASSEMBLY_MAXIMUM_MESSAGE_SIZE_BYTES, &drop_table);
+
+        auto const baseline_time = std::chrono::steady_clock::now();
+        std::vector<uint8_t> const part_zero = {0x11};
+        std::vector<uint8_t> const part_one = {0x22};
+        std::vector<uint8_t> const part_two = {0x33};
+
+        bool accepted = false;
+        EXPECT_FALSE(reassembly_manager.process_chunk(CORE_TEST_NODE_IDENTIFIER, 30, 0, 3, part_zero.data(), part_zero.size(), "core/active_progress", ReliabilityMode::RELIABLE, 1000, TransportHandle::INVALID, accepted, baseline_time).has_value());
+        EXPECT_TRUE(accepted);
+
+        // Unique chunk 1 at 400 ms refreshes the 500 ms idle deadline to 900 ms.
+        EXPECT_FALSE(reassembly_manager.process_chunk(CORE_TEST_NODE_IDENTIFIER, 30, 1, 3, part_one.data(), part_one.size(), std::nullopt, ReliabilityMode::RELIABLE, 1000, TransportHandle::INVALID, accepted, baseline_time + std::chrono::milliseconds(400)).has_value());
+        EXPECT_TRUE(accepted);
+
+        reassembly_manager.evict_expired(baseline_time + std::chrono::milliseconds(700));
+        EXPECT_EQ(reassembly_manager.active_context_count(), 1u);
+        EXPECT_FALSE(drop_table.contains(CORE_TEST_NODE_IDENTIFIER, 30));
+
+        // Duplicate chunk 1 at 800 ms must not extend the deadline past 900 ms.
+        EXPECT_FALSE(reassembly_manager.process_chunk(CORE_TEST_NODE_IDENTIFIER, 30, 1, 3, part_one.data(), part_one.size(), std::nullopt, ReliabilityMode::RELIABLE, 1000, TransportHandle::INVALID, accepted, baseline_time + std::chrono::milliseconds(800)).has_value());
+        EXPECT_TRUE(accepted);
+
+        reassembly_manager.evict_expired(baseline_time + std::chrono::milliseconds(950));
+        EXPECT_EQ(reassembly_manager.active_context_count(), 0u);
+        EXPECT_TRUE(drop_table.contains(CORE_TEST_NODE_IDENTIFIER, 30));
+
+        // A second sequence spanning 800 ms (> 500 ms timeout) completes cleanly with steady progress.
+        EXPECT_FALSE(reassembly_manager.process_chunk(CORE_TEST_NODE_IDENTIFIER, 31, 0, 3, part_zero.data(), part_zero.size(), "core/completes_slowly", ReliabilityMode::RELIABLE, 2000, TransportHandle::INVALID, accepted, baseline_time).has_value());
+        EXPECT_TRUE(accepted);
+        EXPECT_FALSE(reassembly_manager.process_chunk(CORE_TEST_NODE_IDENTIFIER, 31, 1, 3, part_one.data(), part_one.size(), std::nullopt, ReliabilityMode::RELIABLE, 2000, TransportHandle::INVALID, accepted, baseline_time + std::chrono::milliseconds(400)).has_value());
+        EXPECT_TRUE(accepted);
+        reassembly_manager.evict_expired(baseline_time + std::chrono::milliseconds(750));
+        EXPECT_EQ(reassembly_manager.active_context_count(), 1u);
+
+        std::optional<Message> completed = reassembly_manager.process_chunk(CORE_TEST_NODE_IDENTIFIER, 31, 2, 3, part_two.data(), part_two.size(), std::nullopt, ReliabilityMode::RELIABLE, 2000, TransportHandle::INVALID, accepted, baseline_time + std::chrono::milliseconds(800));
+        ASSERT_TRUE(completed.has_value());
+        EXPECT_EQ(completed.value().subject, "core/completes_slowly");
+        ASSERT_EQ(completed.value().payload_size, 3u);
+        EXPECT_EQ(reassembly_manager.active_context_count(), 0u);
+    }
+
+    /**
      * @brief Verify ReassemblyManager enforces orphaned continuation chunk caps and maximum payload limits without leaks.
      */
     TEST(CoreReassemblySuite, ReassemblyManagerOrphanedChunkCapAndMaxPayloadRejection)

@@ -440,14 +440,14 @@ namespace sss::communication
                         uint32_t iteration_timeout_milliseconds = 0;
                         if (timeout_milliseconds > 0)
                         {
-                            auto const remaining_caller_wait = std::chrono::duration_cast<std::chrono::milliseconds>((this->m_active_poll_deadline - current_timestamp)).count();
+                            auto const remaining_caller_wait = std::chrono::ceil<std::chrono::milliseconds>(this->m_active_poll_deadline - current_timestamp).count();
                             int64_t const clamped_caller_wait = std::clamp<int64_t>(remaining_caller_wait, 0, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()));
                             iteration_timeout_milliseconds = static_cast<uint32_t>(clamped_caller_wait);
 
                             auto const next_event_deadline = this->m_scheduled_event_manager.next_due_deadline();
                             if (next_event_deadline.has_value())
                             {
-                                auto const event_remaining = std::chrono::duration_cast<std::chrono::milliseconds>((next_event_deadline.value() - current_timestamp)).count();
+                                auto const event_remaining = std::chrono::ceil<std::chrono::milliseconds>(next_event_deadline.value() - current_timestamp).count();
                                 int64_t const clamped_event_wait = std::clamp<int64_t>(event_remaining, 0, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()));
                                 uint32_t const event_wait_milliseconds = static_cast<uint32_t>(clamped_event_wait);
                                 iteration_timeout_milliseconds = std::min(iteration_timeout_milliseconds, event_wait_milliseconds);

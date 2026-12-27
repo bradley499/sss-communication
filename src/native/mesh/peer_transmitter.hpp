@@ -49,6 +49,22 @@ namespace sss::communication
     };
 
     /**
+     * @brief Targeted transport handles requiring writable notifications after a transmission pump pass.
+     */
+    struct PendingWriteTargets
+    {
+        /**
+         * @brief True when the session control channel requires a writable notification.
+         */
+        bool needs_control_write{false};
+
+        /**
+         * @brief Deduplicated open reliable stream handles that still have queued outbound chunks.
+         */
+        std::vector<core::TransportHandle> reliable_stream_handles{};
+    };
+
+    /**
      * @brief Low-level per-peer wire stream pump, shared memory signal dispatcher, and acknowledgment retry manager.
      */
     class PeerTransmitter
@@ -71,6 +87,21 @@ namespace sss::communication
         PeerTransmitter &operator=(PeerTransmitter const &) = delete;
         PeerTransmitter(PeerTransmitter &&) = delete;
         PeerTransmitter &operator=(PeerTransmitter &&) = delete;
+
+        /**
+         * @brief Compute the bounded reliable stream write byte length constrained by available transmit credit.
+         * @param remaining_bytes Number of unsent bytes remaining in the active wire chunk.
+         * @param available_credit Available transmit flow-control credit reported by the transport reactor.
+         * @returns Maximum byte count safe to pass to the transport write call without exceeding available_credit, or zero when credit is exhausted.
+         */
+        [[nodiscard]] static std::size_t calculate_reliable_write_length(std::size_t const remaining_bytes, int const available_credit) noexcept;
+
+        /**
+         * @brief Determine the minimal set of transport handles that still have queued outbound work on a session.
+         * @param session Peer session whose remaining outbound queue is inspected.
+         * @returns Targeted control and reliable stream handles to re-arm without waking idle sibling streams.
+         */
+        [[nodiscard]] static PendingWriteTargets collect_pending_write_targets(PeerSession const &session);
 
         /**
          * @brief Pump pending wire frames from one peer session onto its primary and child stream sockets.

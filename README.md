@@ -13,6 +13,8 @@ The library automatically selects the transport:
 ## Prerequisites
 This project requires certain packages to be installed onto the system during the build process. To see the full list of packages required for building the library and running the test suites, please see the contents of the file [DEPENDENCIES](DEPENDENCIES).
 
+Building the TypeScript client (`SSS_COMMUNICATION_BUILD_TYPESCRIPT=ON`) additionally requires Node.js, npm, and either Zig or Clang with a `wasm32-wasi` C++ sysroot.
+
 ## Configurations
 The communication engine is configured via a YAML file (either under a top-level `communication:` mapping or as root keys). Connection identity and peer policy fields are required, while shared memory, TLS certificate paths, and internal `tuning` overrides are optional.
 
@@ -237,6 +239,61 @@ Inspect the unique 16-byte binary identifier assigned to this communication node
 sss::communication::NodeIdentifier const identifier = communication.node_identifier();
 ```
 
+## Library (TypeScript)
+The `@sss/sss-communication` package provides a browser WebTransport client backed by the embedded zero-allocation WebAssembly protocol engine. It has zero runtime dependencies, inlines the `.wasm` binary directly (no extra asset hosting required), and supports assembled message payloads up to 16 MB.
+
+### 1. Connecting, Sending, and Receiving Messages
+```ts
+import {
+    communication,
+    reliabilityMode,
+    type message,
+} from "@sss/sss-communication";
+
+const client = new communication(
+    (inboundMessage: message): void => {
+        console.log("Topic:", inboundMessage.topic);
+        console.log("Source:", inboundMessage.sourceNodeIdentifier);
+        console.log("Timestamp:", inboundMessage.timestampMilliseconds);
+        console.log("Payload:", inboundMessage.payload);
+    },
+    (error: Error): void => {
+        console.error("Fatal transport error:", error);
+    },
+    (closeInformation?: WebTransportCloseInfo): void => {
+        console.log("Session closed:", closeInformation);
+    },
+    {
+        // Omit for CA-signed HTTPS servers
+        certificateHashesUrl: "https://host.example.com/certificate-hashes",
+    },
+);
+
+await client.connect("https://host.example.com:4433/sss");
+await client.send("sensor/status", "SYSTEM_ONLINE", reliabilityMode.reliable);
+await client.send("sensor/telemetry", new Uint8Array([0x01, 0x02, 0x03]), reliabilityMode.unreliable);
+await client.close();
+```
+
+### 2. Options (`communicationOptions`)
+|Property|Type|Default|Meaning|
+|---|---|---|---|
+|`nodeIdentifier`|`Uint8Array`|Auto-generated|Optional non-zero 16-byte local node identifier overriding automatic generation.|
+|`serverCertificateHashes`|`WebTransportHash[]`|`undefined`|Optional pinned server certificate SHA-256 digests passed directly to WebTransport. Takes precedence over `certificateHashesUrl` when both are provided.|
+|`certificateHashesUrl`|`string`|`undefined`|Optional URL or relative path returning JSON `{ "hash": "<base64-sha256>" }` for self-signed servers. Omit or leave empty to use standard CA-signed HTTPS verification.|
+|`handshakeTimeoutMilliseconds`|`number`|`10000`|Maximum time in milliseconds to wait for certificate hash fetching, WebTransport connection opening, and the peer handshake response. Must be a positive finite number.|
+
+### 3. Message Structure (`message`)
+|Property|Type|Meaning|
+|---|---|---|
+|`sourceNodeIdentifier`|`Uint8Array`|16-byte unique identifier of the remote node that sent the message.|
+|`timestampMilliseconds`|`bigint`|Message creation timestamp in Unix epoch milliseconds.|
+|`topic`|`string`|UTF-8 subject string identifying the message channel.|
+|`payload`|`Uint8Array`|Raw binary message payload bytes.|
+
+### 4. Browser Requirements
+WebTransport requires an `https://` endpoint URL and a secure browser context (HTTPS or `http://localhost`, or any origin explicitly allowed by browser security settings or flags).
+
 ## CMake Integration
 To link against the library in your `CMakeLists.txt`:
 ```cmake
@@ -252,4 +309,6 @@ add_executable(example_application main.cpp)
 target_link_libraries(example_application PRIVATE sss::communication)
 ```
 
-To build only the zero-dependency platform-agnostic core library (`sss-communication-core_library`) without `libwebsockets`, BoringSSL, or `yaml-cpp`, pass `-DSSS_COMMUNICATION_BUILD_NATIVE_RUNTIME=OFF` during CMake configuration.
+Configure CMake with at least one target enabled:
+- Native C++ library: `-DSSS_COMMUNICATION_BUILD_NATIVE=ON` together with either `-DSSS_COMMUNICATION_BUILD_AS_SHARED_LIBRARY=ON` or `-DSSS_COMMUNICATION_BUILD_AS_STATIC_LIBRARY=ON`.
+- TypeScript client (with embedded WebAssembly): `-DSSS_COMMUNICATION_BUILD_TYPESCRIPT=ON`. This builds the unpacked ESM package in `build/typescript/dist/`, packs `build/typescript/sss-communication-<version>.tgz`, and registers `typescript_tests` in CTest when `SSS_COMMUNICATION_BUILD_TESTS=ON`.

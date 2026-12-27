@@ -16,7 +16,7 @@ namespace sss::communication
           m_reactor(reactor),
           m_connected_peers_counter(connected_peers_counter),
           m_drop_observer(drop_observer),
-          m_reliable_stream_lanes(((reliable_stream_pool_size == 0) ? 1 : reliable_stream_pool_size), ReliableStreamLane{core::TransportHandle::INVALID, 0, NodeIdentifier{}, StreamWriteCursor{nullptr, 0}}),
+          m_reliable_stream_lanes(((reliable_stream_pool_size == 0) ? 1 : reliable_stream_pool_size), ReliableStreamLane{core::TransportHandle::INVALID, 0, NodeIdentifier{}, false, StreamWriteCursor{nullptr, 0}}),
           m_control_write_cursor{nullptr, 0},
           m_outbound_queue(),
           m_pending_shared_memory_signals(std::nullopt),
@@ -496,7 +496,7 @@ namespace sss::communication
 
     ReliableStreamLane const &PeerSession::reliable_stream_lane(std::size_t const lane_index) const noexcept
     {
-        static ReliableStreamLane const empty_lane{core::TransportHandle::INVALID, 0, NodeIdentifier{}, StreamWriteCursor{nullptr, 0}};
+        static ReliableStreamLane const empty_lane{core::TransportHandle::INVALID, 0, NodeIdentifier{}, false, StreamWriteCursor{nullptr, 0}};
         if (lane_index >= this->m_reliable_stream_lanes.size())
             return empty_lane;
         return this->m_reliable_stream_lanes[lane_index];
@@ -568,7 +568,16 @@ namespace sss::communication
         this->m_reliable_stream_lanes[lane_index].stream_handle = stream_handle;
     }
 
-    void PeerSession::bind_lane_sequence(std::size_t const lane_index, uint64_t const sequence_number, NodeIdentifier const &source_identifier) noexcept
+    bool PeerSession::has_active_bulk_lane() const noexcept
+    {
+        for (ReliableStreamLane const &lane : this->m_reliable_stream_lanes)
+            if ((lane.active_sequence_number != 0) && lane.active_sequence_is_bulk)
+                return true;
+
+        return false;
+    }
+
+    void PeerSession::bind_lane_sequence(std::size_t const lane_index, uint64_t const sequence_number, NodeIdentifier const &source_identifier, bool const is_bulk) noexcept
     {
         if (lane_index >= this->m_reliable_stream_lanes.size())
             return;
@@ -576,6 +585,7 @@ namespace sss::communication
         ReliableStreamLane &lane = this->m_reliable_stream_lanes[lane_index];
         lane.active_sequence_number = sequence_number;
         lane.active_source_identifier = source_identifier;
+        lane.active_sequence_is_bulk = is_bulk;
         lane.write_cursor = StreamWriteCursor{nullptr, 0};
     }
 
@@ -587,6 +597,7 @@ namespace sss::communication
         ReliableStreamLane &lane = this->m_reliable_stream_lanes[lane_index];
         lane.active_sequence_number = 0;
         lane.active_source_identifier.fill(0);
+        lane.active_sequence_is_bulk = false;
         lane.write_cursor = StreamWriteCursor{nullptr, 0};
     }
 
@@ -599,6 +610,7 @@ namespace sss::communication
         lane.stream_handle = core::TransportHandle::INVALID;
         lane.active_sequence_number = 0;
         lane.active_source_identifier.fill(0);
+        lane.active_sequence_is_bulk = false;
         lane.write_cursor = StreamWriteCursor{nullptr, 0};
     }
 
