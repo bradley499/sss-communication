@@ -57,6 +57,11 @@ namespace sss::communication
         NodeIdentifier active_source_identifier;
 
         /**
+         * @brief True when the active sequence on this lane exceeds the bulk reliable chunk threshold.
+         */
+        bool active_sequence_is_bulk;
+
+        /**
          * @brief Partial wire write cursor for the active chunk transmitting on this lane.
          */
         StreamWriteCursor write_cursor;
@@ -508,12 +513,19 @@ namespace sss::communication
         void attach_lane_stream(std::size_t const lane_index, core::TransportHandle const stream_handle) noexcept;
 
         /**
+         * @brief Check whether any reliable stream lane in this session is actively transmitting a bulk sequence.
+         * @returns True if at least one lane holds an active bulk sequence, false otherwise.
+         */
+        [[nodiscard]] bool has_active_bulk_lane() const noexcept;
+
+        /**
          * @brief Bind an in-flight sequence number and source identifier to a reliable stream lane.
          * @param lane_index Zero-based target lane index.
          * @param sequence_number Active reliable sequence number.
          * @param source_identifier Originating node binary identifier.
+         * @param is_bulk True if the sequence exceeds the bulk reliable chunk threshold.
          */
-        void bind_lane_sequence(std::size_t const lane_index, uint64_t const sequence_number, NodeIdentifier const &source_identifier) noexcept;
+        void bind_lane_sequence(std::size_t const lane_index, uint64_t const sequence_number, NodeIdentifier const &source_identifier, bool const is_bulk = false) noexcept;
 
         /**
          * @brief Clear the active sequence binding on a lane after terminal completion while keeping its stream open.

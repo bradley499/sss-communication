@@ -308,6 +308,114 @@ namespace sss::communication
         [[nodiscard]] core::TransportHandle release_transport_handle(struct lws *websocket_instance) noexcept;
 
         /**
+         * @brief Cancel any idle keepalive timeout attached to the QUIC UDP listener socket.
+         */
+        void clear_listener_timeout() noexcept;
+
+        /**
+         * @brief Reset tracked in-flight bytes when libwebsockets initializes a QUIC connection congestion state.
+         * @param network_websocket_instance Connection instance pointer.
+         */
+        void on_quic_connection_initialized(struct lws *network_websocket_instance);
+
+        /**
+         * @brief Record newly transmitted QUIC wire bytes for a connection and clear the current blocked flag.
+         * @param network_websocket_instance Connection instance pointer.
+         * @param bytes_sent Number of wire bytes transmitted.
+         */
+        void on_quic_bytes_sent(struct lws *network_websocket_instance, std::size_t const bytes_sent);
+
+        /**
+         * @brief Subtract acknowledged QUIC wire bytes and wake any handles deferred at the congestion floor.
+         * @param network_websocket_instance Connection instance pointer.
+         * @param bytes_acknowledged Number of wire bytes acknowledged by the peer.
+         */
+        void on_quic_bytes_acknowledged(struct lws *network_websocket_instance, std::size_t const bytes_acknowledged);
+
+        /**
+         * @brief Subtract lost QUIC wire bytes from tracked in-flight bytes for a connection.
+         * @param network_websocket_instance Connection instance pointer.
+         * @param bytes_lost Number of wire bytes declared lost.
+         */
+        void on_quic_bytes_lost(struct lws *network_websocket_instance, std::size_t const bytes_lost) noexcept;
+
+        /**
+         * @brief Subtract discarded QUIC wire bytes from tracked in-flight bytes and increment the consecutive discard count.
+         * @param network_websocket_instance Connection instance pointer.
+         * @param bytes_discarded Number of wire bytes discarded by a probe timeout sweep.
+         * @returns Updated consecutive unacknowledged discard count for the connection, or zero when no bytes were discarded.
+         */
+        [[nodiscard]] std::size_t on_quic_bytes_discarded(struct lws *network_websocket_instance, std::size_t const bytes_discarded) noexcept;
+
+        /**
+         * @brief Update whether libwebsockets blocked transmission during the active poll pass.
+         * @param is_blocked True when congestion control or pacing blocked sending.
+         */
+        void on_quic_transmit_blocked_state(bool const is_blocked) noexcept;
+
+        /**
+         * @brief Re-arm writable callbacks for all handles deferred at the QUIC congestion floor.
+         */
+        void wake_congestion_deferred_handles() noexcept;
+
+        /**
+         * @brief Check whether any QUIC connection currently tracks unacknowledged bytes in flight.
+         * @returns True if at least one connection has bytes in flight, false otherwise.
+         */
+        [[nodiscard]] bool has_quic_bytes_in_flight() const noexcept;
+
+        /**
+         * @brief Static congestion control initialization callback registered with libwebsockets.
+         * @param network_websocket_instance Connection instance pointer.
+         */
+        static void quic_congestion_init(struct lws *network_websocket_instance);
+
+        /**
+         * @brief Static congestion control transmit callback registered with libwebsockets.
+         * @param network_websocket_instance Connection instance pointer.
+         * @param bytes_sent Number of wire bytes transmitted.
+         */
+        static void quic_congestion_on_sent(struct lws *network_websocket_instance, std::size_t const bytes_sent);
+
+        /**
+         * @brief Static congestion control acknowledgment callback registered with libwebsockets.
+         * @param network_websocket_instance Connection instance pointer.
+         * @param bytes_acknowledged Number of wire bytes acknowledged by the peer.
+         * @param round_trip_time Measured round-trip time in microseconds.
+         */
+        static void quic_congestion_on_acknowledgment(struct lws *network_websocket_instance, std::size_t const bytes_acknowledged, lws_usec_t const round_trip_time);
+
+        /**
+         * @brief Static congestion control packet-loss callback registered with libwebsockets.
+         * @param network_websocket_instance Connection instance pointer.
+         * @param bytes_lost Number of wire bytes declared lost.
+         */
+        static void quic_congestion_on_loss(struct lws *network_websocket_instance, std::size_t const bytes_lost);
+
+        /**
+         * @brief Static congestion control discard callback registered with libwebsockets.
+         * @param network_websocket_instance Connection instance pointer.
+         * @param bytes_discarded Number of wire bytes discarded by a probe timeout sweep.
+         */
+        static void quic_congestion_on_discard(struct lws *network_websocket_instance, std::size_t const bytes_discarded);
+
+        /**
+         * @brief Static congestion control send-permission callback registered with libwebsockets.
+         * @param network_websocket_instance Connection instance pointer.
+         * @param bytes_to_send Candidate packet size in bytes.
+         * @returns Non-zero if transmission is permitted, zero otherwise.
+         */
+        static int quic_congestion_can_send(struct lws *network_websocket_instance, std::size_t const bytes_to_send);
+
+        /**
+         * @brief Static congestion control pacing-delay callback registered with libwebsockets.
+         * @param network_websocket_instance Connection instance pointer.
+         * @param bytes_to_send Candidate packet size in bytes.
+         * @returns Required pacing delay in microseconds before sending.
+         */
+        static lws_usec_t quic_congestion_get_pacing_delay(struct lws *network_websocket_instance, std::size_t const bytes_to_send);
+
+        /**
          * @brief Pointer to the libwebsockets context managing kernel polling loops.
          */
         struct lws_context *m_websocket_context;
@@ -316,6 +424,11 @@ namespace sss::communication
          * @brief Pointer to the QUIC mesh vhost hosting active listeners and adopted descriptors.
          */
         struct lws_vhost *m_mesh_vhost;
+
+        /**
+         * @brief Pointer to the QUIC UDP listener socket that must remain open when peer sessions close.
+         */
+        struct lws *m_quic_listener;
 
         /**
          * @brief Pointer to the OpenSSL server context for certificate management.
@@ -371,6 +484,31 @@ namespace sss::communication
          * @brief Live libwebsockets instances scheduled for disconnection whose pending callbacks must be suppressed.
          */
         std::unordered_set<struct lws *> m_disconnecting_instances;
+
+        /**
+         * @brief True while handle_lws_event is dispatching a writable callback on the reactor thread.
+         */
+        bool m_in_writable_callback;
+
+        /**
+         * @brief Tracked unacknowledged QUIC wire bytes in flight per network connection instance.
+         */
+        std::unordered_map<struct lws *, std::size_t> m_quic_bytes_in_flight;
+
+        /**
+         * @brief Consecutive unacknowledged probe timeout discards observed per network connection instance.
+         */
+        std::unordered_map<struct lws *, std::size_t> m_quic_consecutive_discards;
+
+        /**
+         * @brief Unidirectional stream handles deferred at the libwebsockets congestion floor until an acknowledgment arrives.
+         */
+        std::unordered_set<core::TransportHandle> m_congestion_deferred_handles;
+
+        /**
+         * @brief True when congestion control or pacing blocked QUIC transmission during the current poll pass.
+         */
+        bool m_current_pollout_blocked;
 
         /**
          * @brief Mutex protecting concurrent reads and updates of the currently loaded SSL_CTX certificate hash.

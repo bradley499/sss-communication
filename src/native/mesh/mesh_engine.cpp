@@ -475,25 +475,7 @@ namespace sss::communication
 
     void MeshEngine::evict_stale_reassemblies(std::chrono::steady_clock::time_point const current_time)
     {
-        std::vector<core::TransportHandle> expired_streams;
-        this->m_context.mesh_core().core().evict_expired(current_time, &expired_streams);
-        for (core::TransportHandle const expired_stream_handle : expired_streams)
-        {
-            if (expired_stream_handle == core::TransportHandle::INVALID)
-                continue;
-
-            core::TransportHandle parent_handle = core::TransportHandle::INVALID;
-            PeerSession *const session = this->m_session_store.resolve_session(expired_stream_handle, parent_handle);
-            if ((session != nullptr) && (parent_handle != core::TransportHandle::INVALID) && (expired_stream_handle != parent_handle))
-            {
-                session->nullify_stream_references(expired_stream_handle);
-                this->m_context.reactor().disconnect(expired_stream_handle);
-            }
-            else
-            {
-                this->on_connection_destroyed(expired_stream_handle);
-            }
-        }
+        this->m_context.mesh_core().core().evict_expired(current_time, nullptr);
         this->m_router.evict_stale_relays(current_time);
     }
 

@@ -245,3 +245,181 @@ TEST(MeshIngressAndBackpressureSuite, MalformedProtobufWirePayloadRejected)
     manager.mesh_engine().on_wire_data_received(handle, bytes.data(), bytes.size());
     EXPECT_TRUE(manager.peer_sessions().empty());
 }
+
+/**
+ * @brief Verify reliable stream write length clamping prevents exceeding available transmit credit.
+ */
+TEST(MeshIngressAndBackpressureSuite, ReliableWriteLengthClampsToAvailableCredit)
+{
+    constexpr std::size_t CHUNK_BYTES = 65568U;
+
+    EXPECT_EQ(PeerTransmitter::calculate_reliable_write_length(CHUNK_BYTES, -1), 0U);
+    EXPECT_EQ(PeerTransmitter::calculate_reliable_write_length(CHUNK_BYTES, 0), 0U);
+    EXPECT_EQ(PeerTransmitter::calculate_reliable_write_length(CHUNK_BYTES, 1), 0U);
+    EXPECT_EQ(PeerTransmitter::calculate_reliable_write_length(CHUNK_BYTES, 7), 0U);
+    EXPECT_EQ(PeerTransmitter::calculate_reliable_write_length(CHUNK_BYTES, 8), 8U);
+    EXPECT_EQ(PeerTransmitter::calculate_reliable_write_length(0U, 12000), 0U);
+    EXPECT_EQ(PeerTransmitter::calculate_reliable_write_length(CHUNK_BYTES, 12000), 12000U);
+    EXPECT_EQ(PeerTransmitter::calculate_reliable_write_length(CHUNK_BYTES, static_cast<int>(CHUNK_BYTES)), CHUNK_BYTES);
+    EXPECT_EQ(PeerTransmitter::calculate_reliable_write_length(CHUNK_BYTES, 131072), CHUNK_BYTES);
+}
+
+/**
+ * @brief Verify pending write target selection avoids waking idle sessions or sibling reliable stream lanes.
+ */
+TEST(MeshIngressAndBackpressureSuite, PendingWriteTargetsAvoidWakingIdleSessionOrSiblingLanes)
+{
+    std::filesystem::path const configuration_path = create_test_configuration("ig_targets.yaml", 35506);
+    TestCommunicationManager manager(configuration_path);
+
+    core::TransportHandle const session_handle = core::make_transport_handle(0x7500ULL);
+    core::TransportHandle const stream_zero = core::make_transport_handle(0x7501ULL);
+    core::TransportHandle const stream_one = core::make_transport_handle(0x7502ULL);
+    NodeIdentifier const origin = make_ingress_node_id(0x55U);
+    std::vector<uint8_t> const small_payload = {0x11U, 0x22U};
+
+    // Case 1: Reliable chunks bound to open lane 1 must only re-arm stream_one, not session or idle stream_zero.
+    PeerSession reliable_session(session_handle, "127.0.0.1:4751", false, 64U, PeerLimit{}, 2U);
+    reliable_session.set_handshake_completed(true);
+    reliable_session.attach_lane_stream(0U, stream_zero);
+    reliable_session.attach_lane_stream(1U, stream_one);
+
+    std::vector<std::shared_ptr<MessageDescriptor>> reliable_chunks = manager.mesh_core().slice_data_frames("targets/reliable", small_payload.data(), small_payload.size(), ReliabilityMode::RELIABLE, 77ULL, manager.now(), origin);
+    ASSERT_EQ(reliable_chunks.size(), 1U);
+    std::size_t const resolved_lane = reliable_session.resolve_lane_index(*(reliable_chunks.front().get()));
+    core::TransportHandle const expected_stream = ((resolved_lane == 0U) ? stream_zero : stream_one);
+    EXPECT_TRUE(reliable_session.enqueue_chunk(reliable_chunks.front(), false, 100U, manager.now()));
+
+    PendingWriteTargets const reliable_targets = PeerTransmitter::collect_pending_write_targets(reliable_session);
+    EXPECT_FALSE(reliable_targets.needs_control_write);
+    ASSERT_EQ(reliable_targets.reliable_stream_handles.size(), 1U);
+    EXPECT_EQ(reliable_targets.reliable_stream_handles.front(), expected_stream);
+
+    // Case 2: Reliable chunks whose target lane lacks an open stream request a control write to open the lane.
+    PeerSession unattached_session(session_handle, "127.0.0.1:4752", false, 64U, PeerLimit{}, 2U);
+    unattached_session.set_handshake_completed(true);
+    EXPECT_TRUE(unattached_session.enqueue_chunk(reliable_chunks.front(), false, 100U, manager.now()));
+
+    PendingWriteTargets const unattached_targets = PeerTransmitter::collect_pending_write_targets(unattached_session);
+    EXPECT_TRUE(unattached_targets.needs_control_write);
+    EXPECT_TRUE(unattached_targets.reliable_stream_handles.empty());
+
+    // Case 3: Unreliable chunks request a control write without waking reliable stream lanes.
+    PeerSession unreliable_session(session_handle, "127.0.0.1:4753", false, 64U, PeerLimit{}, 2U);
+    unreliable_session.set_handshake_completed(true);
+    std::vector<std::shared_ptr<MessageDescriptor>> unreliable_chunks = manager.mesh_core().slice_data_frames("targets/unreliable", small_payload.data(), small_payload.size(), ReliabilityMode::UNRELIABLE, 78ULL, manager.now(), origin);
+    ASSERT_EQ(unreliable_chunks.size(), 1U);
+    EXPECT_TRUE(unreliable_session.enqueue_chunk(unreliable_chunks.front(), false, 100U, manager.now()));
+
+    PendingWriteTargets const unreliable_targets = PeerTransmitter::collect_pending_write_targets(unreliable_session);
+    EXPECT_TRUE(unreliable_targets.needs_control_write);
+    EXPECT_TRUE(unreliable_targets.reliable_stream_handles.empty());
+}
+
+/**
+ * @brief Verify stale reliable reassembly eviction preserves active peer session and attached stream handle.
+ */
+TEST(MeshIngressAndBackpressureSuite, StaleReassemblyEvictionPreservesActivePeerStream)
+{
+    std::filesystem::path const configuration_path = create_test_configuration("ig_stale_evict.yaml", 35505);
+    TestCommunicationManager manager(configuration_path);
+
+    core::TransportHandle const session_handle = core::make_transport_handle(0x7601ULL);
+    core::TransportHandle const stream_handle = core::make_transport_handle(0x7602ULL);
+    PeerSession *const session = CommunicationTestAccess::register_mock_peer(manager, session_handle, "127.0.0.1:4760", false, PeerLimit{}, true);
+    ASSERT_NE(session, nullptr);
+    session->attach_lane_stream(0U, stream_handle);
+
+    NodeIdentifier const origin = make_ingress_node_id(0x09U);
+    std::vector<uint8_t> const partial_payload = {0xAAU, 0xBBU, 0xCCU};
+    bool accepted = false;
+    auto const start_time = manager.now();
+    std::optional<Message> completed = CommunicationTestAccess::process_chunk_direct(manager.mesh_core(), origin, 901ULL, 0U, 2U, partial_payload.data(), partial_payload.size(), "stale/reliable", ReliabilityMode::RELIABLE, 1000LL, stream_handle, accepted, start_time);
+    EXPECT_FALSE(completed.has_value());
+    EXPECT_TRUE(accepted);
+    EXPECT_EQ(core::MeshCoreTestAccess::active_reassembly_context_count(manager.mesh_core().core()), 1U);
+
+    auto const expired_time = (start_time + std::chrono::milliseconds(manager.configuration().reliable_reassembly_timeout_milliseconds() + 100U));
+    manager.mesh_engine().evict_stale_reassemblies(expired_time);
+
+    EXPECT_EQ(core::MeshCoreTestAccess::active_reassembly_context_count(manager.mesh_core().core()), 0U);
+    EXPECT_TRUE(manager.mesh_core().core().is_sequence_dropped(origin, 901ULL));
+    EXPECT_EQ(manager.peer_sessions().size(), 1U);
+    std::vector<core::TransportHandle> const active_streams = session->active_stream_handles();
+    ASSERT_EQ(active_streams.size(), 1U);
+    EXPECT_EQ(active_streams.front(), stream_handle);
+}
+
+/**
+ * @brief Verify bulk reliable sequences serialize per peer while small reliable messages still use idle sibling lanes.
+ */
+TEST(MeshIngressAndBackpressureSuite, BulkReliableSchedulingSerializesBulkWhileAllowingSmallMessagesOnSiblingLanes)
+{
+    std::filesystem::path const configuration_path = create_test_configuration("ig_bulk_sched.yaml", 35507);
+    TestCommunicationManager manager(configuration_path);
+
+    core::TransportHandle const session_handle = core::make_transport_handle(0x7700ULL);
+    core::TransportHandle const stream_zero = core::make_transport_handle(0x7701ULL);
+    core::TransportHandle const stream_one = core::make_transport_handle(0x7702ULL);
+    core::TransportHandle const stream_two = core::make_transport_handle(0x7703ULL);
+    core::TransportHandle const stream_three = core::make_transport_handle(0x7704ULL);
+    NodeIdentifier const origin = make_ingress_node_id(0x77U);
+
+    PeerSession session(session_handle, "127.0.0.1:4770", false, 256U, PeerLimit{}, 4U);
+    session.set_handshake_completed(true);
+    session.attach_lane_stream(0U, stream_zero);
+    session.attach_lane_stream(1U, stream_one);
+    session.attach_lane_stream(2U, stream_two);
+    session.attach_lane_stream(3U, stream_three);
+
+    // Pick subjects deterministically mapped to sibling lanes 1 and 2.
+    std::vector<uint8_t> const bulk_payload((2ULL * 1024ULL) * 1024ULL, 0x42U);
+    std::vector<uint8_t> const small_payload = {0x01U, 0x02U, 0x03U, 0x04U};
+
+    std::vector<std::shared_ptr<MessageDescriptor>> bulk_chunks;
+    std::vector<std::shared_ptr<MessageDescriptor>> small_chunks;
+    for (std::size_t candidate_index = 0U; candidate_index < 128U; ++candidate_index)
+    {
+        std::string const subject = ("bulk/test/" + std::to_string(candidate_index));
+        if (bulk_chunks.empty())
+        {
+            auto trial_chunks = manager.mesh_core().slice_data_frames(subject, bulk_payload.data(), bulk_payload.size(), ReliabilityMode::RELIABLE, 801ULL, manager.now(), origin);
+            if (!trial_chunks.empty() && (session.resolve_lane_index(*(trial_chunks.front().get())) == 1U))
+                bulk_chunks = std::move(trial_chunks);
+        }
+        if (small_chunks.empty())
+        {
+            auto trial_chunks = manager.mesh_core().slice_data_frames(subject, small_payload.data(), small_payload.size(), ReliabilityMode::RELIABLE, 802ULL, manager.now(), origin);
+            if (!trial_chunks.empty() && (session.resolve_lane_index(*(trial_chunks.front().get())) == 2U))
+                small_chunks = std::move(trial_chunks);
+        }
+        if (!bulk_chunks.empty() && !small_chunks.empty())
+            break;
+    }
+
+    ASSERT_FALSE(bulk_chunks.empty());
+    ASSERT_GT(bulk_chunks.front().get()->total_chunks(), 16U);
+    ASSERT_FALSE(small_chunks.empty());
+    ASSERT_EQ(small_chunks.front().get()->total_chunks(), 1U);
+
+    EXPECT_TRUE(session.enqueue_chunk(bulk_chunks.front(), false, 256U, manager.now()));
+    EXPECT_TRUE(session.enqueue_chunk(small_chunks.front(), false, 256U, manager.now()));
+
+    // Bind lane 0 to an active bulk sequence; lane 1 (second bulk) must be blocked while lane 2 (small) proceeds.
+    session.bind_lane_sequence(0U, 800ULL, origin, true);
+    EXPECT_TRUE(session.has_active_bulk_lane());
+
+    PendingWriteTargets const blocked_targets = PeerTransmitter::collect_pending_write_targets(session);
+    EXPECT_FALSE(blocked_targets.needs_control_write);
+    EXPECT_EQ(std::find(blocked_targets.reliable_stream_handles.begin(), blocked_targets.reliable_stream_handles.end(), stream_one), blocked_targets.reliable_stream_handles.end());
+    EXPECT_NE(std::find(blocked_targets.reliable_stream_handles.begin(), blocked_targets.reliable_stream_handles.end(), stream_two), blocked_targets.reliable_stream_handles.end());
+
+    // Releasing lane 0 unblocks the second bulk message on lane 1.
+    session.release_lane_sequence(0U);
+    EXPECT_FALSE(session.has_active_bulk_lane());
+
+    PendingWriteTargets const unblocked_targets = PeerTransmitter::collect_pending_write_targets(session);
+    EXPECT_FALSE(unblocked_targets.needs_control_write);
+    EXPECT_NE(std::find(unblocked_targets.reliable_stream_handles.begin(), unblocked_targets.reliable_stream_handles.end(), stream_one), unblocked_targets.reliable_stream_handles.end());
+    EXPECT_NE(std::find(unblocked_targets.reliable_stream_handles.begin(), unblocked_targets.reliable_stream_handles.end(), stream_two), unblocked_targets.reliable_stream_handles.end());
+}

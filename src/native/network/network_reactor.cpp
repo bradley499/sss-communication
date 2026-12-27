@@ -27,58 +27,19 @@ namespace
     constexpr std::size_t LWS_PROTOCOL_RECEIVE_BUFFER_SIZE = 262144;
 
     /**
-     * @brief Target QUIC transmission window and initial congestion window size (64 MB).
+     * @brief Initial QUIC congestion window size (256 KB).
      */
-    constexpr uint64_t QUIC_TRANSMISSION_WINDOW_SIZE = (64ULL * 1024 * 1024);
+    constexpr uint64_t QUIC_INITIAL_CONGESTION_WINDOW_SIZE = (256ULL * 1024ULL);
 
     /**
-     * @brief Maximum transmission unit for QUIC frames (65535 bytes).
+     * @brief Maximum QUIC receive flow-control window size accepted by libwebsockets (16 MB).
      */
-    constexpr uint32_t QUIC_MAXIMUM_TRANSMISSION_UNIT = 65535;
+    constexpr uint64_t QUIC_MAXIMUM_RECEIVE_WINDOW_SIZE = (16ULL * 1024ULL * 1024ULL);
 
     /**
-     * @brief Maximum post-service writable re-arm passes retained per transport handle to drain queued QUIC frames.
+     * @brief Credit threshold covering libwebsockets' single-MTU headroom floor during congestion throttling.
      */
-    constexpr std::size_t MAXIMUM_PENDING_FLUSH_PASSES = 4096U;
-
-    /**
-     * @brief Estimated QUIC packet payload size in bytes used to bound post-write writable re-arm passes.
-     */
-    constexpr std::size_t ESTIMATED_QUIC_PACKET_PAYLOAD_BYTES = 1024U;
-
-    /**
-     * @brief Congestion control callback executed when a packet is transmitted on a connection.
-     * @param network_websocket_instance Connection instance pointer.
-     * @param bytes Number of bytes sent over the wire.
-     */
-    void loopback_on_sent(struct lws *network_websocket_instance, std::size_t const bytes)
-    {
-        if (lws_cc_ops_newreno.on_sent)
-            lws_cc_ops_newreno.on_sent(network_websocket_instance, bytes);
-    }
-
-    /**
-     * @brief Congestion control callback executed when an acknowledgment is received.
-     * @param network_websocket_instance Connection instance pointer.
-     * @param bytes_acknowledged Number of acknowledged bytes.
-     * @param round_trip_time Measured round-trip time in microseconds.
-     */
-    void loopback_on_ack(struct lws *network_websocket_instance, std::size_t const bytes_acknowledged, lws_usec_t const round_trip_time)
-    {
-        if (lws_cc_ops_newreno.on_ack)
-            lws_cc_ops_newreno.on_ack(network_websocket_instance, bytes_acknowledged, round_trip_time);
-    }
-
-    /**
-     * @brief Pacing delay calculation for loopback/mesh transport (returns 0 to eliminate latency bottlenecks).
-     * @param network_websocket_instance Connection instance pointer.
-     * @param bytes_to_send Number of bytes pending transmission.
-     * @returns Pacing delay in microseconds (always 0).
-     */
-    lws_usec_t loopback_get_pacing_delay(struct lws * /* network_websocket_instance */, std::size_t const /* bytes_to_send */)
-    {
-        return 0;
-    }
+    constexpr int QUIC_CONGESTION_FLOOR_CREDIT_BYTES = 1500;
 
     /**
      * @brief QUIC transmit credit calculation callback maintaining minimum window size.
@@ -90,7 +51,7 @@ namespace
      */
     uint64_t loopback_quic_transmit_credit_callback(struct lws * /* websocket_instance */, uint64_t const current_window, uint64_t const /* consumed_bytes */, uint64_t const /* time_since_last_update_microseconds */)
     {
-        return ((current_window < QUIC_TRANSMISSION_WINDOW_SIZE) ? QUIC_TRANSMISSION_WINDOW_SIZE : current_window);
+        return ((current_window < QUIC_MAXIMUM_RECEIVE_WINDOW_SIZE) ? QUIC_MAXIMUM_RECEIVE_WINDOW_SIZE : current_window);
     }
 
     /**
@@ -122,6 +83,7 @@ namespace sss::communication
     NetworkReactor::NetworkReactor()
         : m_websocket_context(nullptr),
           m_mesh_vhost(nullptr),
+          m_quic_listener(nullptr),
           m_server_ssl_context(nullptr),
           m_tls_credentials(),
           m_event_listener(nullptr),
@@ -133,6 +95,11 @@ namespace sss::communication
           m_raw_descriptor_callbacks(),
           m_pending_flush_passes(),
           m_disconnecting_instances(),
+          m_in_writable_callback(false),
+          m_quic_bytes_in_flight(),
+          m_quic_consecutive_discards(),
+          m_congestion_deferred_handles(),
+          m_current_pollout_blocked(false),
           m_certificate_hash_mutex(),
           m_current_certificate_hash(std::nullopt)
     {
@@ -142,6 +109,7 @@ namespace sss::communication
     NetworkReactor::NetworkReactor(std::filesystem::path const &certificate_path, std::filesystem::path const &private_key_path)
         : m_websocket_context(nullptr),
           m_mesh_vhost(nullptr),
+          m_quic_listener(nullptr),
           m_server_ssl_context(nullptr),
           m_tls_credentials(((!certificate_path.empty() && !private_key_path.empty()) ? TransportLayerSecurityCertificate(certificate_path, private_key_path) : TransportLayerSecurityCertificate())),
           m_event_listener(nullptr),
@@ -153,6 +121,11 @@ namespace sss::communication
           m_raw_descriptor_callbacks(),
           m_pending_flush_passes(),
           m_disconnecting_instances(),
+          m_in_writable_callback(false),
+          m_quic_bytes_in_flight(),
+          m_quic_consecutive_discards(),
+          m_congestion_deferred_handles(),
+          m_current_pollout_blocked(false),
           m_certificate_hash_mutex(),
           m_current_certificate_hash(std::nullopt)
     {
@@ -215,6 +188,9 @@ namespace sss::communication
         this->m_lws_to_handle.erase(iterator);
         this->m_handle_to_lws.erase(released_handle);
         this->m_pending_flush_passes.erase(released_handle);
+        this->m_congestion_deferred_handles.erase(released_handle);
+        this->m_quic_bytes_in_flight.erase(websocket_instance);
+        this->m_quic_consecutive_discards.erase(websocket_instance);
         this->m_disconnecting_instances.erase(websocket_instance);
 
         auto paused_iterator = std::find(this->m_flow_control_paused_streams.begin(), this->m_flow_control_paused_streams.end(), released_handle);
@@ -239,11 +215,10 @@ namespace sss::communication
         creation_info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT | LWS_SERVER_OPTION_EXPLICIT_VHOSTS | LWS_SERVER_OPTION_ALLOW_NON_SSL_ON_SSL_PORT | LWS_SERVER_OPTION_ALLOW_LISTEN_SHARE | LWS_SERVER_OPTION_CMDLINE_FORCE_H3 | LWS_SERVER_OPTION_DISABLE_IPV6;
         creation_info.retry_and_idle_policy = &s_idle_ping_policy;
         creation_info.user = this;
-        creation_info.quic_initial_cwnd = static_cast<unsigned int>(QUIC_TRANSMISSION_WINDOW_SIZE);
-        creation_info.quic_mtu = QUIC_MAXIMUM_TRANSMISSION_UNIT;
+        creation_info.quic_initial_cwnd = static_cast<unsigned int>(QUIC_INITIAL_CONGESTION_WINDOW_SIZE);
 
-        static struct lws_cc_ops const s_loopback_congestion_ops = {lws_cc_ops_newreno.init, loopback_on_sent, loopback_on_ack, lws_cc_ops_newreno.on_loss, lws_cc_ops_newreno.on_discard, lws_cc_ops_newreno.on_persistent_congestion, lws_cc_ops_newreno.can_send, loopback_get_pacing_delay};
-        creation_info.quic_cc_ops = &s_loopback_congestion_ops;
+        static struct lws_cc_ops const s_quic_congestion_ops = {&NetworkReactor::quic_congestion_init, &NetworkReactor::quic_congestion_on_sent, &NetworkReactor::quic_congestion_on_acknowledgment, &NetworkReactor::quic_congestion_on_loss, &NetworkReactor::quic_congestion_on_discard, lws_cc_ops_newreno.on_persistent_congestion, &NetworkReactor::quic_congestion_can_send, &NetworkReactor::quic_congestion_get_pacing_delay};
+        creation_info.quic_cc_ops = &s_quic_congestion_ops;
         creation_info.quic_tx_credit_cb = loopback_quic_transmit_credit_callback;
         std::size_t const clamped_buffer_size = std::clamp<std::size_t>(buffer_size_bytes, 4096U, static_cast<std::size_t>(std::numeric_limits<unsigned int>::max()));
         creation_info.pt_serv_buf_size = static_cast<unsigned int>(clamped_buffer_size);
@@ -312,6 +287,7 @@ namespace sss::communication
         struct lws *quic_listener = lws_create_adopt_udp(mesh_vhost, bind_address, static_cast<int>(listen_port), LWS_CAUDP_BIND, "webtransport", nullptr, nullptr, nullptr, nullptr, "quic_listen");
         if (quic_listener != nullptr)
         {
+            this->m_quic_listener = quic_listener;
             (void)this->ensure_transport_handle(quic_listener);
         }
         else
@@ -338,11 +314,17 @@ namespace sss::communication
             struct lws_context *context_to_destroy = this->m_websocket_context;
             this->m_websocket_context = nullptr;
             this->m_mesh_vhost = nullptr;
+            this->m_quic_listener = nullptr;
             lws_context_destroy(context_to_destroy);
         }
         this->m_raw_descriptor_callbacks.clear();
         this->m_pending_flush_passes.clear();
+        this->m_quic_bytes_in_flight.clear();
+        this->m_quic_consecutive_discards.clear();
+        this->m_congestion_deferred_handles.clear();
+        this->m_current_pollout_blocked = false;
         this->m_disconnecting_instances.clear();
+        this->m_in_writable_callback = false;
         this->m_server_ssl_context = nullptr;
         this->m_flow_control_paused_streams.clear();
         this->m_handle_to_lws.clear();
@@ -354,6 +336,7 @@ namespace sss::communication
         if (this->m_websocket_context == nullptr)
             return 0;
 
+        this->m_current_pollout_blocked = false;
         int service_result = 0;
         if (timeout_milliseconds <= 0)
         {
@@ -366,6 +349,9 @@ namespace sss::communication
             service_result = lws_service(this->m_websocket_context, 0);
             lws_sul_cancel(&this->m_service_timeout_timer);
         }
+        this->m_current_pollout_blocked = false;
+
+        this->clear_listener_timeout();
 
         // Re-arm writable notifications after lws_service because sibling QUIC child connections can clear shared listener POLLOUT.
         for (auto flush_iterator = this->m_pending_flush_passes.begin(); flush_iterator != this->m_pending_flush_passes.end();)
@@ -420,10 +406,11 @@ namespace sss::communication
             return;
 
         struct lws *const websocket_instance = this->lookup_lws(transport_handle);
-        if (websocket_instance != nullptr)
+        if ((websocket_instance != nullptr) && (websocket_instance != this->m_quic_listener))
         {
             this->m_disconnecting_instances.insert(websocket_instance);
             this->m_pending_flush_passes.erase(transport_handle);
+            this->m_congestion_deferred_handles.erase(transport_handle);
             lws_set_timeout(websocket_instance, PENDING_TIMEOUT_CLOSE_ACK, LWS_TO_KILL_ASYNC);
         }
     }
@@ -434,8 +421,25 @@ namespace sss::communication
             return;
 
         struct lws *const websocket_instance = this->lookup_lws(transport_handle);
-        if (websocket_instance != nullptr)
-            lws_callback_on_writable(websocket_instance);
+        if (websocket_instance == nullptr)
+            return;
+
+        if (this->m_in_writable_callback)
+        {
+            try
+            {
+                auto const existing_iterator = this->m_pending_flush_passes.find(transport_handle);
+                std::size_t const current_passes = ((existing_iterator != this->m_pending_flush_passes.end()) ? existing_iterator->second : 0U);
+                if (current_passes == 0U)
+                    this->m_pending_flush_passes.insert_or_assign(transport_handle, 1U);
+            }
+            catch (...)
+            {
+            }
+            return;
+        }
+
+        lws_callback_on_writable(websocket_instance);
     }
 
     int NetworkReactor::write_wire_data(core::TransportHandle const transport_handle, uint8_t const *data_buffer, std::size_t const length, bool const is_terminal)
@@ -451,11 +455,10 @@ namespace sss::communication
         int const written_bytes = lws_write(websocket_instance, const_cast<unsigned char *>(data_buffer), length, static_cast<enum lws_write_protocol>(write_flags));
         if (written_bytes > 0)
         {
-            std::size_t const additional_passes = (((static_cast<std::size_t>(written_bytes) + (ESTIMATED_QUIC_PACKET_PAYLOAD_BYTES - 1U)) / ESTIMATED_QUIC_PACKET_PAYLOAD_BYTES) + 1U);
             auto const existing_iterator = this->m_pending_flush_passes.find(transport_handle);
             std::size_t const current_passes = ((existing_iterator != this->m_pending_flush_passes.end()) ? existing_iterator->second : 0U);
-            std::size_t const updated_passes = std::min(MAXIMUM_PENDING_FLUSH_PASSES, (current_passes + additional_passes));
-            this->m_pending_flush_passes.insert_or_assign(transport_handle, updated_passes);
+            if (current_passes == 0U)
+                this->m_pending_flush_passes.insert_or_assign(transport_handle, 1U);
         }
 
         return written_bytes;
@@ -762,6 +765,12 @@ namespace sss::communication
             case LWS_CALLBACK_QT_SERVER_RECEIVE:
             case LWS_CALLBACK_QT_CLIENT_RECEIVE:
             {
+                if ((length == 0U) && (websocket_instance != nullptr) && (lws_wt_is_session(websocket_instance) != 0))
+                {
+                    this->disconnect(transport_handle);
+                    return -1;
+                }
+
                 if (this->m_event_listener != nullptr)
                     this->m_event_listener->on_wire_data_received(transport_handle, static_cast<uint8_t const *>(inbound_data), length);
                 break;
@@ -772,14 +781,39 @@ namespace sss::communication
             case LWS_CALLBACK_CLIENT_HTTP_WRITEABLE:
             case LWS_CALLBACK_HTTP_WRITEABLE:
             {
+                if ((lws_wt_is_unidi(websocket_instance) != 0) && (this->m_current_pollout_blocked || this->has_quic_bytes_in_flight()) && (lws_wsi_tx_credit(websocket_instance, LWSTXCR_US_TO_PEER, 0) <= QUIC_CONGESTION_FLOOR_CREDIT_BYTES))
+                {
+                    this->m_congestion_deferred_handles.insert(transport_handle);
+                    break;
+                }
+
                 if (this->m_event_listener != nullptr)
-                    this->m_event_listener->on_peer_writable(transport_handle);
+                {
+                    bool const previous_in_writable_callback = this->m_in_writable_callback;
+                    this->m_in_writable_callback = true;
+                    try
+                    {
+                        this->m_event_listener->on_peer_writable(transport_handle);
+                    }
+                    catch (...)
+                    {
+                        this->m_in_writable_callback = previous_in_writable_callback;
+                        throw;
+                    }
+                    this->m_in_writable_callback = previous_in_writable_callback;
+                }
                 break;
             }
 
             case LWS_CALLBACK_OPENSSL_LOAD_EXTRA_SERVER_VERIFY_CERTS:
             {
                 this->m_server_ssl_context = static_cast<SSL_CTX *>(user_data);
+                if (this->m_server_ssl_context != nullptr)
+                {
+                    (void)SSL_CTX_set_options(this->m_server_ssl_context, SSL_OP_NO_TICKET);
+                    (void)SSL_CTX_set_session_cache_mode(this->m_server_ssl_context, SSL_SESS_CACHE_OFF);
+                    (void)SSL_CTX_set_num_tickets(this->m_server_ssl_context, 0U);
+                }
                 break;
             }
 
@@ -790,6 +824,14 @@ namespace sss::communication
             case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
             case LWS_CALLBACK_WSI_DESTROY:
             {
+                if (websocket_instance == this->m_quic_listener)
+                    this->m_quic_listener = nullptr;
+                else
+                    this->clear_listener_timeout();
+
+                this->m_quic_bytes_in_flight.erase(websocket_instance);
+                this->m_quic_consecutive_discards.erase(websocket_instance);
+
                 core::TransportHandle const destroyed_handle = this->release_transport_handle(websocket_instance);
                 if ((destroyed_handle != core::TransportHandle::INVALID) && (this->m_event_listener != nullptr))
                     this->m_event_listener->on_connection_destroyed(destroyed_handle);
@@ -801,6 +843,205 @@ namespace sss::communication
         }
 
         return 0;
+    }
+
+    void NetworkReactor::clear_listener_timeout() noexcept
+    {
+        if ((this->m_websocket_context != nullptr) && (this->m_quic_listener != nullptr))
+            lws_set_timeout(this->m_quic_listener, NO_PENDING_TIMEOUT, 0);
+    }
+
+    void NetworkReactor::on_quic_connection_initialized(struct lws *network_websocket_instance)
+    {
+        if (network_websocket_instance != nullptr)
+        {
+            this->m_quic_bytes_in_flight.insert_or_assign(network_websocket_instance, 0U);
+            this->m_quic_consecutive_discards.erase(network_websocket_instance);
+        }
+    }
+
+    void NetworkReactor::on_quic_bytes_sent(struct lws *network_websocket_instance, std::size_t const bytes_sent)
+    {
+        this->m_current_pollout_blocked = false;
+        if (network_websocket_instance == nullptr)
+            return;
+
+        auto const existing_iterator = this->m_quic_bytes_in_flight.find(network_websocket_instance);
+        std::size_t const current_bytes = ((existing_iterator != this->m_quic_bytes_in_flight.end()) ? existing_iterator->second : 0U);
+        this->m_quic_bytes_in_flight.insert_or_assign(network_websocket_instance, current_bytes + bytes_sent);
+    }
+
+    void NetworkReactor::on_quic_bytes_acknowledged(struct lws *network_websocket_instance, std::size_t const bytes_acknowledged)
+    {
+        this->m_current_pollout_blocked = false;
+        if (network_websocket_instance != nullptr)
+        {
+            this->m_quic_consecutive_discards.erase(network_websocket_instance);
+            auto const existing_iterator = this->m_quic_bytes_in_flight.find(network_websocket_instance);
+            if (existing_iterator != this->m_quic_bytes_in_flight.end())
+            {
+                if (existing_iterator->second > bytes_acknowledged)
+                    existing_iterator->second -= bytes_acknowledged;
+                else
+                    this->m_quic_bytes_in_flight.erase(existing_iterator);
+            }
+        }
+        this->wake_congestion_deferred_handles();
+    }
+
+    void NetworkReactor::on_quic_bytes_lost(struct lws *network_websocket_instance, std::size_t const bytes_lost) noexcept
+    {
+        if (network_websocket_instance == nullptr)
+            return;
+
+        auto const existing_iterator = this->m_quic_bytes_in_flight.find(network_websocket_instance);
+        if (existing_iterator == this->m_quic_bytes_in_flight.end())
+            return;
+
+        if (existing_iterator->second > bytes_lost)
+            existing_iterator->second -= bytes_lost;
+        else
+            this->m_quic_bytes_in_flight.erase(existing_iterator);
+    }
+
+    std::size_t NetworkReactor::on_quic_bytes_discarded(struct lws *network_websocket_instance, std::size_t const bytes_discarded) noexcept
+    {
+        if (network_websocket_instance == nullptr)
+            return 0U;
+
+        auto const existing_iterator = this->m_quic_bytes_in_flight.find(network_websocket_instance);
+        if (existing_iterator != this->m_quic_bytes_in_flight.end())
+        {
+            if (existing_iterator->second > bytes_discarded)
+                existing_iterator->second -= bytes_discarded;
+            else
+                this->m_quic_bytes_in_flight.erase(existing_iterator);
+        }
+
+        if (bytes_discarded == 0U)
+            return 0U;
+
+        auto const discard_iterator = this->m_quic_consecutive_discards.find(network_websocket_instance);
+        std::size_t const updated_discards = (((discard_iterator != this->m_quic_consecutive_discards.end()) ? discard_iterator->second : 0U) + 1U);
+        try
+        {
+            this->m_quic_consecutive_discards.insert_or_assign(network_websocket_instance, updated_discards);
+        }
+        catch (...)
+        {
+        }
+        return updated_discards;
+    }
+
+    void NetworkReactor::on_quic_transmit_blocked_state(bool const is_blocked) noexcept
+    {
+        this->m_current_pollout_blocked = is_blocked;
+    }
+
+    void NetworkReactor::wake_congestion_deferred_handles() noexcept
+    {
+        if (this->m_congestion_deferred_handles.empty())
+            return;
+
+        std::unordered_set<core::TransportHandle> deferred_handles = std::move(this->m_congestion_deferred_handles);
+        this->m_congestion_deferred_handles.clear();
+        for (core::TransportHandle const deferred_handle : deferred_handles)
+        {
+            struct lws *const websocket_instance = this->lookup_lws(deferred_handle);
+            if (websocket_instance != nullptr)
+                lws_callback_on_writable(websocket_instance);
+        }
+    }
+
+    bool NetworkReactor::has_quic_bytes_in_flight() const noexcept
+    {
+        for (auto const &entry : this->m_quic_bytes_in_flight)
+            if (entry.second > 0U)
+                return true;
+
+        return false;
+    }
+
+    void NetworkReactor::quic_congestion_init(struct lws *network_websocket_instance)
+    {
+        if (lws_cc_ops_newreno.init != nullptr)
+            lws_cc_ops_newreno.init(network_websocket_instance);
+
+        NetworkReactor *const reactor = (((network_websocket_instance != nullptr) && (lws_get_context(network_websocket_instance) != nullptr)) ? static_cast<NetworkReactor *>(lws_context_user(lws_get_context(network_websocket_instance))) : nullptr);
+        if (reactor != nullptr)
+            reactor->on_quic_connection_initialized(network_websocket_instance);
+    }
+
+    void NetworkReactor::quic_congestion_on_sent(struct lws *network_websocket_instance, std::size_t const bytes_sent)
+    {
+        if (lws_cc_ops_newreno.on_sent != nullptr)
+            lws_cc_ops_newreno.on_sent(network_websocket_instance, bytes_sent);
+
+        NetworkReactor *const reactor = (((network_websocket_instance != nullptr) && (lws_get_context(network_websocket_instance) != nullptr)) ? static_cast<NetworkReactor *>(lws_context_user(lws_get_context(network_websocket_instance))) : nullptr);
+        if (reactor != nullptr)
+            reactor->on_quic_bytes_sent(network_websocket_instance, bytes_sent);
+    }
+
+    void NetworkReactor::quic_congestion_on_acknowledgment(struct lws *network_websocket_instance, std::size_t const bytes_acknowledged, lws_usec_t const round_trip_time)
+    {
+        if (lws_cc_ops_newreno.on_ack != nullptr)
+            lws_cc_ops_newreno.on_ack(network_websocket_instance, bytes_acknowledged, round_trip_time);
+
+        NetworkReactor *const reactor = (((network_websocket_instance != nullptr) && (lws_get_context(network_websocket_instance) != nullptr)) ? static_cast<NetworkReactor *>(lws_context_user(lws_get_context(network_websocket_instance))) : nullptr);
+        if (reactor != nullptr)
+            reactor->on_quic_bytes_acknowledged(network_websocket_instance, bytes_acknowledged);
+    }
+
+    void NetworkReactor::quic_congestion_on_loss(struct lws *network_websocket_instance, std::size_t const bytes_lost)
+    {
+        if (lws_cc_ops_newreno.on_loss != nullptr)
+            lws_cc_ops_newreno.on_loss(network_websocket_instance, bytes_lost);
+
+        NetworkReactor *const reactor = (((network_websocket_instance != nullptr) && (lws_get_context(network_websocket_instance) != nullptr)) ? static_cast<NetworkReactor *>(lws_context_user(lws_get_context(network_websocket_instance))) : nullptr);
+        if (reactor != nullptr)
+            reactor->on_quic_bytes_lost(network_websocket_instance, bytes_lost);
+    }
+
+    void NetworkReactor::quic_congestion_on_discard(struct lws *network_websocket_instance, std::size_t const bytes_discarded)
+    {
+        if (lws_cc_ops_newreno.on_discard != nullptr)
+            lws_cc_ops_newreno.on_discard(network_websocket_instance, bytes_discarded);
+
+        NetworkReactor *const reactor = (((network_websocket_instance != nullptr) && (lws_get_context(network_websocket_instance) != nullptr)) ? static_cast<NetworkReactor *>(lws_context_user(lws_get_context(network_websocket_instance))) : nullptr);
+        std::size_t const consecutive_discards = ((reactor != nullptr) ? reactor->on_quic_bytes_discarded(network_websocket_instance, bytes_discarded) : ((bytes_discarded > 0U) ? 2U : 0U));
+
+        if (consecutive_discards == 1U)
+        {
+            if (lws_cc_ops_newreno.on_loss != nullptr)
+                lws_cc_ops_newreno.on_loss(network_websocket_instance, 0U);
+        }
+        else if (consecutive_discards >= 2U)
+        {
+            if (lws_cc_ops_newreno.on_persistent_congestion != nullptr)
+                lws_cc_ops_newreno.on_persistent_congestion(network_websocket_instance);
+        }
+    }
+
+    int NetworkReactor::quic_congestion_can_send(struct lws *network_websocket_instance, std::size_t const bytes_to_send)
+    {
+        int const allowed = ((lws_cc_ops_newreno.can_send != nullptr) ? lws_cc_ops_newreno.can_send(network_websocket_instance, bytes_to_send) : 1);
+
+        NetworkReactor *const reactor = (((network_websocket_instance != nullptr) && (lws_get_context(network_websocket_instance) != nullptr)) ? static_cast<NetworkReactor *>(lws_context_user(lws_get_context(network_websocket_instance))) : nullptr);
+        if (reactor != nullptr)
+            reactor->on_quic_transmit_blocked_state(allowed == 0);
+
+        return allowed;
+    }
+
+    lws_usec_t NetworkReactor::quic_congestion_get_pacing_delay(struct lws *network_websocket_instance, std::size_t const bytes_to_send)
+    {
+        lws_usec_t const pacing_delay = ((lws_cc_ops_newreno.get_pacing_delay != nullptr) ? lws_cc_ops_newreno.get_pacing_delay(network_websocket_instance, bytes_to_send) : 0);
+
+        NetworkReactor *const reactor = (((network_websocket_instance != nullptr) && (lws_get_context(network_websocket_instance) != nullptr)) ? static_cast<NetworkReactor *>(lws_context_user(lws_get_context(network_websocket_instance))) : nullptr);
+        if (reactor != nullptr)
+            reactor->on_quic_transmit_blocked_state(pacing_delay > 0);
+
+        return pacing_delay;
     }
 
     void NetworkReactor::request_poll() noexcept

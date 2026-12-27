@@ -12,6 +12,7 @@
 #include <memory>
 #include <numeric>
 #include <thread>
+#include <time.h>
 #include <unordered_set>
 #include <vector>
 
@@ -2313,4 +2314,168 @@ TEST(IntegrationSuite, SubjectFilterRegexEnforcementAcrossMesh)
 
     std::error_code remove_error;
     std::filesystem::remove(hub_configuration_path, remove_error);
+}
+
+/**
+ * @brief Verify the QUIC UDP listener stays alive and accepts new peers after an idle period following disconnect.
+ */
+TEST(IntegrationSuite, ListenerSurvivesIdlePeriodAfterLastPeerDisconnects)
+{
+    auto const server_configuration = create_node_config("it_listener_server", 34549, {}, 2, 4, 5000, 65536, 4096, false);
+    auto const first_client_configuration = create_node_config("it_listener_client_first", 34550, {"127.0.0.1:34549"}, 2, 4, 5000, 65536, 4096, false);
+    auto const second_client_configuration = create_node_config("it_listener_client_second", 34551, {"127.0.0.1:34549"}, 2, 4, 5000, 65536, 4096, false);
+
+    CommunicationManager server_node(server_configuration);
+    std::unique_ptr<CommunicationManager> first_client_node = std::make_unique<CommunicationManager>(first_client_configuration);
+
+    std::vector<CommunicationManager *> first_nodes = {&server_node, first_client_node.get()};
+    ASSERT_TRUE(wait_for_connections(first_nodes, 1, std::chrono::milliseconds(5000)));
+
+    std::vector<uint8_t> const first_payload = {0x10U, 0x20U, 0x30U};
+    EXPECT_TRUE(first_client_node->broadcast("listener/phase1", first_payload, ReliabilityMode::RELIABLE));
+
+    std::optional<Message> first_message;
+    auto const first_deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(2000));
+    while (std::chrono::steady_clock::now() < first_deadline)
+    {
+        step_nodes(first_nodes, 1, 1);
+        first_message = server_node.pop_message();
+        if (first_message.has_value())
+            break;
+    }
+    ASSERT_TRUE(first_message.has_value());
+    EXPECT_EQ(first_message.value().subject, "listener/phase1");
+
+    core::TransportHandle first_client_handle = core::TransportHandle::INVALID;
+    for (std::unique_ptr<PeerSession> const &peer_session : CommunicationTestAccess::peer_sessions(server_node))
+    {
+        if ((peer_session != nullptr) && (peer_session->remote_identifier() == first_client_node->node_identifier_bytes()))
+        {
+            first_client_handle = peer_session->transport_handle();
+            break;
+        }
+    }
+    ASSERT_NE(first_client_handle, core::TransportHandle::INVALID);
+
+    CommunicationTestAccess::network_reactor(server_node).disconnect(first_client_handle);
+    first_client_node.reset();
+
+    std::vector<CommunicationManager *> server_only = {&server_node};
+    auto const disconnect_deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(3000));
+    while (std::chrono::steady_clock::now() < disconnect_deadline)
+    {
+        step_nodes(server_only, 1, 10);
+        if ((CommunicationTestAccess::connected_peers_count(server_node) == 0U) && !CommunicationTestAccess::network_reactor(server_node).is_active_handle(first_client_handle))
+            break;
+    }
+    ASSERT_EQ(CommunicationTestAccess::connected_peers_count(server_node), 0U);
+    ASSERT_FALSE(CommunicationTestAccess::network_reactor(server_node).is_active_handle(first_client_handle));
+
+    // Stay idle longer than libwebsockets default 5-second keepalive_timeout.
+    auto const idle_deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(6000));
+    while (std::chrono::steady_clock::now() < idle_deadline)
+        step_nodes(server_only, 1, 20);
+
+    std::unique_ptr<CommunicationManager> second_client_node = std::make_unique<CommunicationManager>(second_client_configuration);
+    std::vector<CommunicationManager *> second_nodes = {&server_node, second_client_node.get()};
+    ASSERT_TRUE(wait_for_connections(second_nodes, 1, std::chrono::milliseconds(5000)));
+
+    std::vector<uint8_t> const second_payload = {0x40U, 0x50U, 0x60U};
+    EXPECT_TRUE(second_client_node->broadcast("listener/phase2", second_payload, ReliabilityMode::RELIABLE));
+
+    std::optional<Message> second_message;
+    auto const second_deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(2000));
+    while (std::chrono::steady_clock::now() < second_deadline)
+    {
+        step_nodes(second_nodes, 1, 1);
+        second_message = server_node.pop_message();
+        if (second_message.has_value())
+            break;
+    }
+    ASSERT_TRUE(second_message.has_value());
+    EXPECT_EQ(second_message.value().subject, "listener/phase2");
+    EXPECT_EQ(second_message.value().payload_size, second_payload.size());
+}
+
+/**
+ * @brief Verify an unresponsive peer during a large reliable transfer does not spin CPU in retransmission loops.
+ */
+TEST(IntegrationSuite, UnresponsivePeerDuringLargeTransferDoesNotSpinCpu)
+{
+    auto const server_configuration = create_node_config("it_unresponsive_server", 34552, {}, 8, 16, 5000, 65536, 4096, false);
+    auto const client_configuration = create_node_config("it_unresponsive_client", 34553, {"127.0.0.1:34552"}, 8, 16, 5000, 65536, 4096, false);
+
+    CommunicationManager server_node(server_configuration);
+    CommunicationManager client_node(client_configuration);
+
+    std::vector<CommunicationManager *> connected_nodes = {&server_node, &client_node};
+    ASSERT_TRUE(wait_for_connections(connected_nodes, 1, std::chrono::milliseconds(5000)));
+
+    std::vector<uint8_t> const warmup_payload = {0xAAU, 0xBBU, 0xCCU, 0xDDU};
+    ASSERT_TRUE(server_node.broadcast("burst/warmup", warmup_payload, ReliabilityMode::RELIABLE));
+
+    std::optional<Message> warmup_message;
+    auto const warmup_deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(2000));
+    while (std::chrono::steady_clock::now() < warmup_deadline)
+    {
+        step_nodes(connected_nodes, 1, 1);
+        warmup_message = client_node.pop_message();
+        if (warmup_message.has_value())
+            break;
+    }
+    ASSERT_TRUE(warmup_message.has_value());
+    EXPECT_EQ(warmup_message.value().subject, "burst/warmup");
+
+    std::vector<uint8_t> const large_payload((2ULL * 1024ULL * 1024ULL), 0x5AU);
+    ASSERT_TRUE(server_node.broadcast("burst/unresponsive", large_payload, ReliabilityMode::RELIABLE));
+
+    // Stop servicing client_node while keeping its UDP socket bound so acknowledgments cease silently.
+    auto const settle_deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(600));
+    while (std::chrono::steady_clock::now() < settle_deadline)
+        server_node.process(5U);
+
+    struct timespec cpu_start_time = {};
+    ASSERT_EQ(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_start_time), 0);
+
+    std::size_t iteration_count = 0U;
+    auto const measure_deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(1000));
+    while (std::chrono::steady_clock::now() < measure_deadline)
+    {
+        server_node.process(5U);
+        ++iteration_count;
+    }
+
+    struct timespec cpu_end_time = {};
+    ASSERT_EQ(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_end_time), 0);
+
+    double const cpu_elapsed_milliseconds = ((static_cast<double>(cpu_end_time.tv_sec - cpu_start_time.tv_sec) * 1000.0) + (static_cast<double>(cpu_end_time.tv_nsec - cpu_start_time.tv_nsec) / 1000000.0));
+    EXPECT_LT(cpu_elapsed_milliseconds, 250.0);
+    EXPECT_LT(iteration_count, 400U);
+}
+
+/**
+ * @brief Verify idle process calls with millisecond timeouts sleep properly instead of busy-spinning.
+ */
+TEST(IntegrationSuite, IdleProcessWithMillisecondTimeoutDoesNotBusySpin)
+{
+    auto const node_configuration = create_node_config("it_idle_process_timeout", 34554, {}, 2, 4, 5000, 65536, 4096, false);
+    CommunicationManager node(node_configuration);
+
+    struct timespec cpu_start_time = {};
+    ASSERT_EQ(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_start_time), 0);
+
+    std::size_t iteration_count = 0U;
+    auto const measure_deadline = (std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
+    while (std::chrono::steady_clock::now() < measure_deadline)
+    {
+        node.process(10U);
+        ++iteration_count;
+    }
+
+    struct timespec cpu_end_time = {};
+    ASSERT_EQ(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_end_time), 0);
+
+    double const cpu_elapsed_milliseconds = ((static_cast<double>(cpu_end_time.tv_sec - cpu_start_time.tv_sec) * 1000.0) + (static_cast<double>(cpu_end_time.tv_nsec - cpu_start_time.tv_nsec) / 1000000.0));
+    EXPECT_LT(iteration_count, 100U);
+    EXPECT_LT(cpu_elapsed_milliseconds, 50.0);
 }
