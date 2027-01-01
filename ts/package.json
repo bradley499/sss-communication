@@ -1,6 +1,6 @@
 {
   "name": "@sss/sss-communication",
-  "version": "0.6.0",
+  "private": true,
   "description": "TypeScript WebTransport client for sss-communication",
   "type": "module",
   "main": "./build/dist/index.js",

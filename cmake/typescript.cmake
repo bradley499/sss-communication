@@ -290,6 +290,10 @@ if (_SSS_COMMUNICATION_DIRECT_WASM)
     add_custom_target(${PROJECT_NAME}_typescript ALL
         DEPENDS ${WASM_TS_TARGET_DEPENDS}
     )
+
+    install(FILES "${WASM_TS_PACKAGE_TARBALL}"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/sss/communication"
+    )
 elseif (_SSS_COMMUNICATION_SPAWN_TYPESCRIPT_SUBBUILD)
     message(STATUS "${PROJECT_NAME}: Building ${PROJECT_NAME} TypeScript and WebAssembly client")
 
@@ -328,5 +332,9 @@ elseif (_SSS_COMMUNICATION_SPAWN_TYPESCRIPT_SUBBUILD)
         COMMAND "${CMAKE_COMMAND}" --build "${SSS_COMMUNICATION_TYPESCRIPT_BINARY_DIR}" --parallel
         USES_TERMINAL
         COMMENT "Building TypeScript client"
+    )
+
+    install(FILES "${SSS_COMMUNICATION_TYPESCRIPT_BINARY_DIR}/${PROJECT_NAME}-${PROJECT_VERSION}.tgz"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/sss/communication"
     )
 endif()
