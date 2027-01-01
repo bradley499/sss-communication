@@ -59,9 +59,10 @@ if (_SSS_COMMUNICATION_DIRECT_WASM)
 
     find_program(TSC_EXECUTABLE
         NAMES tsc
-        HINTS
+        PATHS
             "${WASM_TS_TOOLS_DIR}/node_modules/.bin"
             "${TS_PACKAGE_DIR}/node_modules/.bin"
+        NO_DEFAULT_PATH
     )
     if (NOT TSC_EXECUTABLE)
         execute_process(
@@ -75,7 +76,8 @@ if (_SSS_COMMUNICATION_DIRECT_WASM)
         unset(TSC_EXECUTABLE CACHE)
         find_program(TSC_EXECUTABLE
             NAMES tsc
-            HINTS "${WASM_TS_TOOLS_DIR}/node_modules/.bin"
+            PATHS "${WASM_TS_TOOLS_DIR}/node_modules/.bin"
+            NO_DEFAULT_PATH
             REQUIRED
         )
     endif()
