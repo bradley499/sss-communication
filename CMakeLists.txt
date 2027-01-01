@@ -18,7 +18,7 @@ endif()
 
 project(sss-communication
         LANGUAGES C CXX
-        VERSION 0.7.0
+        VERSION 0.8.0
         DESCRIPTION "A peer-to-peer mesh networking library for distributed applications using WebTransport")
 
 include(GNUInstallDirs)

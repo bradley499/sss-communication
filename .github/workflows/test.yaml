@@ -5,8 +5,16 @@ on:
 
 jobs:
   test:
-    name: Build and Run Tests
-    runs-on: ubuntu-latest
+    name: Build and Run Tests (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
