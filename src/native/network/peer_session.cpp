@@ -417,10 +417,11 @@ namespace sss::communication
                 return ((source_identifier == queued_chunk->source_node_identifier()) && (queued_chunk->sequence_number() == sequence_number));
             });
 
-        if (optional_chunk.has_value())
-            this->reset_control_cursor_if_matching(optional_chunk.value().get());
+        if (!optional_chunk.has_value())
+            return nullptr;
 
-        return optional_chunk.value_or(nullptr);
+        this->reset_control_cursor_if_matching(optional_chunk.value().get());
+        return std::move(optional_chunk.value());
     }
 
     bool PeerSession::enqueue_pending_shared_memory_signal(SharedMemorySignalPacket const &packet)
