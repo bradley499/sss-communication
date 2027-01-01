@@ -5,19 +5,17 @@ on:
     branches: [main]
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Extract version from CMakeLists.txt
-        id: cmake_version
-        shell: bash
-        run: |
-          VERSION=$(sed -zEn 's/.*project\([^)]*VERSION\s+([0-9.]+).*/\1/p' CMakeLists.txt)
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       - name: Install dependencies
         run: |
@@ -43,14 +41,43 @@ jobs:
           cd build
           make package -j$(nproc)
 
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: |
+            build/*.deb
+            build/typescript/*.tgz
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract version from CMakeLists.txt
+        id: cmake_version
+        shell: bash
+        run: |
+          VERSION=$(sed -zEn 's/.*project\([^)]*VERSION\s+([0-9.]+).*/\1/p' CMakeLists.txt)
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
       - name: Create release and upload package
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.cmake_version.outputs.version }}
           name: Release v${{ steps.cmake_version.outputs.version }}
           files: |
-            build/*.deb
-            build/typescript/*.tgz
+            artifacts/*.deb
+            artifacts/typescript/*.tgz
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
